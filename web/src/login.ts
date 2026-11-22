@@ -60,7 +60,13 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     }
   });
 
-  root.append(h('main', { class: 'login' }, h('p', { class: 'brand' }, '문서 동시편집'), form));
+  const legal = h(
+    'p',
+    { class: 'legal' },
+    '본 제품은 한글과컴퓨터의 한/글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다. ',
+    h('a', { href: '/third-party-licenses.txt', target: '_blank', rel: 'noopener' }, '오픈소스 고지'),
+  );
+  root.append(h('main', { class: 'login' }, h('p', { class: 'brand' }, '문서 동시편집'), form, legal));
   username.focus();
   return () => {};
 }
