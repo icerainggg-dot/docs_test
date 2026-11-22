@@ -14,7 +14,7 @@ import type { Request, Response, NextFunction } from 'express';
 import * as Y from 'yjs';
 import { unzipSync } from 'fflate';
 import { Server } from '@hocuspocus/server';
-import { initRhwp, openDocument, blankHwpx } from '../src/shared/rhwp-node.ts';
+import { initRhwp, openDocument, blankHwpx, DEFAULT_HWP_FONTS, type HwpFonts } from '../src/shared/rhwp-node.ts';
 import { seedYDoc, upgradeTables, needsUpgrade } from '../src/shared/model.ts';
 import { parseXlsx } from '../src/shared/xlsx/parse.ts';
 import { blankXlsx } from '../src/shared/xlsx/write.ts';
@@ -57,6 +57,11 @@ export interface ServerOptions {
   tls?: { cert: string | Buffer; key: string | Buffer } | null;
   /** HTTPS 일 때 이 포트로 들어온 HTTP 요청을 HTTPS 로 넘긴다 (기본: 환경변수 HTTP_REDIRECT_PORT) */
   httpRedirectPort?: number | null;
+  /**
+   * 새 한글 문서의 기본 글꼴 (기본: 본문 KoPubWorld바탕체 Medium, 쪽 번호·머리말 맑은 고딕).
+   * 환경변수 HWP_FONT_BATANG, HWP_FONT_DOTUM 으로 바꿀 수 있습니다.
+   */
+  hwpFonts?: HwpFonts;
   log?: Logger;
 }
 
@@ -119,6 +124,10 @@ export async function createServer({
   tls = tlsFromEnv(),
   secureCookie = process.env.COOKIE_SECURE === '1' || !!tls,
   httpRedirectPort = process.env.HTTP_REDIRECT_PORT ? Number(process.env.HTTP_REDIRECT_PORT) : null,
+  hwpFonts = {
+    batang: process.env.HWP_FONT_BATANG?.trim() || DEFAULT_HWP_FONTS.batang,
+    dotum: process.env.HWP_FONT_DOTUM?.trim() || DEFAULT_HWP_FONTS.dotum,
+  },
   log = console,
 }: ServerOptions = {}): Promise<CoeditServer> {
   await initRhwp();
@@ -368,7 +377,7 @@ export async function createServer({
       res.status(400).json({ error: errorMessage(e) });
       return;
     }
-    const base = uploaded ?? (kind === 'xlsx' ? blankXlsx() : blankHwpx());
+    const base = uploaded ?? (kind === 'xlsx' ? blankXlsx() : blankHwpx(hwpFonts));
     let title = String(req.query.title || '').trim().slice(0, 200);
     if (!title) title = filename.replace(/\.(hwpx?|hml|xlsx)$/i, '') || (kind === 'xlsx' ? '새 통합 문서' : '새 문서');
 

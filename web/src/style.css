@@ -36,7 +36,8 @@ body,
 body {
   background: var(--bg);
   color: var(--ink);
-  font: 15px/1.5 'Pretendard', 'Noto Sans KR', 'Malgun Gothic', 'Apple SD Gothic Neo', system-ui, sans-serif;
+  /* 화면 기본 글꼴: 맑은 고딕, 없으면 KoPub돋움(설치된 경우), 그다음 각 운영체제의 한글 글꼴 */
+  font: 15px/1.5 '맑은 고딕', 'Malgun Gothic', 'KoPubWorld돋움체 Medium', 'KoPubWorldDotum Medium', 'KoPub돋움체 Medium', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Pretendard', system-ui, sans-serif;
 }
 a {
   color: var(--accent);
@@ -699,7 +700,7 @@ dialog.share .actions {
   position: absolute;
   inset: 0;
   color: #111;
-  font-family: '맑은 고딕', 'Malgun Gothic', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif;
+  font-family: '맑은 고딕', 'Malgun Gothic', 'KoPubWorld돋움체 Medium', 'Noto Sans KR', 'Apple SD Gothic Neo', sans-serif;
   font-size: 14.7px;
 }
 .cells .c {
@@ -778,7 +779,7 @@ dialog.share .actions {
   overflow: hidden;
   white-space: pre;
   font: inherit;
-  font-family: '맑은 고딕', 'Malgun Gothic', 'Noto Sans KR', sans-serif;
+  font-family: '맑은 고딕', 'Malgun Gothic', 'KoPubWorld돋움체 Medium', 'Noto Sans KR', sans-serif;
   font-size: 14.7px;
   line-height: 1.25;
   color: transparent;
