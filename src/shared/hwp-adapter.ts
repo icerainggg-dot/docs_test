@@ -79,6 +79,19 @@ export interface PageInfo {
   height: number;
 }
 
+export interface TableDims {
+  rowCount: number;
+  colCount: number;
+  cellCount: number;
+}
+
+export interface CellInfo {
+  row: number;
+  col: number;
+  rowSpan: number;
+  colSpan: number;
+}
+
 export interface CharProps {
   charShapeId: number;
   bold: boolean;
@@ -233,6 +246,38 @@ export class HwpAdapter {
   controlCount(ref: ListRef, i: number): number {
     if (!isBody(ref)) return 0;
     return parse<number[]>(this.doc.getControlTextPositions(ref.sec, i)).length;
+  }
+
+  /** 표의 크기. 표가 아니면 null. */
+  tableDims(sec: number, para: number, ctrl: number): TableDims | null {
+    try {
+      return parse<TableDims>(this.doc.getTableDimensions(sec, para, ctrl));
+    } catch {
+      return null;
+    }
+  }
+
+  /** 칸의 위치(왼쪽 위 행·열, 0부터)와 병합 크기 */
+  cellInfo(sec: number, para: number, ctrl: number, cell: number): CellInfo {
+    return parse<CellInfo>(this.doc.getCellInfo(sec, para, ctrl, cell));
+  }
+
+  /** 행 넣기: row 의 아래(below) 또는 위 */
+  insertRow(sec: number, para: number, ctrl: number, row: number, below: boolean): void {
+    this.doc.insertTableRow(sec, para, ctrl, row, below);
+  }
+
+  deleteRow(sec: number, para: number, ctrl: number, row: number): void {
+    this.doc.deleteTableRow(sec, para, ctrl, row);
+  }
+
+  /** 열 넣기: col 의 오른쪽(right) 또는 왼쪽 */
+  insertCol(sec: number, para: number, ctrl: number, col: number, right: boolean): void {
+    this.doc.insertTableColumn(sec, para, ctrl, col, right);
+  }
+
+  deleteCol(sec: number, para: number, ctrl: number, col: number): void {
+    this.doc.deleteTableColumn(sec, para, ctrl, col);
   }
 
   /** 컨트롤이 표이면 셀 수를, 아니면 0 을 돌려준다. */

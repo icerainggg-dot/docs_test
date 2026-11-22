@@ -5,7 +5,9 @@ import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { Reconciler, collectChanges } from '../../../src/shared/reconciler.ts';
 import type { Changes } from '../../../src/shared/reconciler.ts';
-import { getLists, keyOfList, bodyKey, cellKey, isBodyKey, paraId, paraText } from '../../../src/shared/model.ts';
+import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, parseKey, tableKey, cellKey, tableRows, tableCols, emptyCellList } from '../../../src/shared/model.ts';
+import type { Tables } from '../../../src/shared/model.ts';
+import * as tops from '../../../src/shared/table-ops.ts';
 import type { Lists, ParaList } from '../../../src/shared/model.ts';
 import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef } from '../../../src/shared/hwp-adapter.ts';
 import * as ops from '../../../src/shared/ops.ts';
@@ -78,6 +80,7 @@ export class Editor {
   readonly ydoc: Y.Doc;
   readonly awareness: AwarenessLike;
   readonly lists: Lists;
+  readonly tables: Tables;
   readonly rec: Reconciler;
   readonly adapter: HwpAdapter;
   readonly undoManager: Y.UndoManager;
@@ -101,14 +104,16 @@ export class Editor {
     this.ydoc = ydoc;
     this.awareness = awareness;
     this.lists = getLists(ydoc);
+    this.tables = getTables(ydoc);
     this.rec = new Reconciler(hwp, ydoc);
     this.rec.syncAll();
     this.adapter = this.rec.adapter;
 
-    this.undoManager = new Y.UndoManager(this.lists, { trackedOrigins: new Set([LOCAL]), captureTimeout: 600 });
+    this.undoManager = new Y.UndoManager([this.lists, this.tables], { trackedOrigins: new Set([LOCAL]), captureTimeout: 600 });
 
     this.onDeep = (events, tr) => this.handleChanges(events, tr);
     this.lists.observeDeep(this.onDeep);
+    this.tables.observeDeep(this.onDeep);
     this.onAwareness = () => this.emit('awareness');
     awareness.on('change', this.onAwareness);
     awareness.setLocalStateField('user', user);
@@ -118,6 +123,7 @@ export class Editor {
 
   destroy(): void {
     this.lists.unobserveDeep(this.onDeep);
+    this.tables.unobserveDeep(this.onDeep);
     this.awareness.off('change', this.onAwareness);
     this.undoManager.destroy();
     if (this.deferTimer) clearTimeout(this.deferTimer);
@@ -293,10 +299,13 @@ export class Editor {
     const inCell = h.parentParaIndex !== undefined && h.parentParaIndex !== null && h.parentParaIndex !== NONE;
     if (inCell) {
       if (h.cellPath && h.cellPath.length > 1) return null; // 표 안의 표는 아직 편집하지 않는다
-      const ownerId = this.rec.ids(bodyKey(h.sectionIndex))[h.parentParaIndex!];
-      if (ownerId === undefined || h.controlIndex === undefined || h.cellIndex === undefined) return null;
-      key = cellKey(ownerId, h.controlIndex, h.cellIndex);
+      if (h.controlIndex === undefined || h.cellIndex === undefined) return null;
+      const found = this.rec.cellKeyAt(h.sectionIndex, h.parentParaIndex!, h.controlIndex, h.cellIndex);
+      if (!found) return null;
+      key = found;
       idx = h.cellParaIndex ?? 0;
+      // 동시에 넣은 행과 열이 만나는 칸은 아직 문단 리스트가 없다. 처음 누를 때 만든다.
+      if (!this.lists.has(key) && !this.readOnly) this.ydoc.transact(() => this.lists.set(key, emptyCellList(key)), 'cell-init');
     } else {
       key = bodyKey(h.sectionIndex);
       idx = h.paragraphIndex;
@@ -578,6 +587,99 @@ export class Editor {
     const key = extend ? head.key : bodyKey(toEnd ? this.adapter.sectionCount() - 1 : 0);
     const idx = toEnd ? this.list(key).length - 1 : 0;
     this.moveHead({ key, idx, off: toEnd ? this.textLen(key, idx) : 0 }, extend);
+  }
+
+  // ── 표 ──────────────────────────────────────────────────────
+
+  /** 커서가 표 칸 안에 있으면 그 표와 칸 정보 */
+  tableContext(): { tkey: string; rowId: string; colId: string; row: number; col: number; rowSpan: number; colSpan: number; rows: string[]; cols: string[] } | null {
+    const { head } = this.selection();
+    const k = parseKey(head.key);
+    if (k.type !== 'cell') return null;
+    const tkey = tableKey(k.ownerId, k.ctrl);
+    const t = this.tables.get(tkey);
+    const ref = this.rec.ref(head.key);
+    if (!t || !ref) return null;
+    const info = this.adapter.cellInfo(ref.sec, ref.parent, ref.ctrl, ref.cell);
+    return { tkey, rowId: k.rowId, colId: k.colId, ...info, rows: tableRows(t), cols: tableCols(t) };
+  }
+
+  /** 표의 칸들이 시작하는 (행, 열)과 병합 크기 */
+  private tableCells(): { row: number; col: number; rowSpan: number; colSpan: number }[] {
+    const { head } = this.selection();
+    const ref = this.rec.ref(head.key);
+    if (!ref) return [];
+    const dims = this.adapter.tableDims(ref.sec, ref.parent, ref.ctrl);
+    return dims ? Array.from({ length: dims.cellCount }, (_, i) => this.adapter.cellInfo(ref.sec, ref.parent, ref.ctrl, i)) : [];
+  }
+
+  /** 행 넣기 (아래 또는 위). 안 되면 까닭을 돌려준다. */
+  insertTableRow(below: boolean): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    this.ydoc.transact(() => tops.insertRow(this.ydoc, t.tkey, below ? t.row + t.rowSpan : t.row), LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  insertTableCol(right: boolean): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    this.ydoc.transact(() => tops.insertCol(this.ydoc, t.tkey, right ? t.col + t.colSpan : t.col), LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  /** 커서가 있는 행 지우기 */
+  deleteTableRow(): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    if (t.rows.length <= 1) return '표의 마지막 행은 지울 수 없습니다.';
+    // 병합된 칸이 시작하는 행을 지우면 그 칸의 위치 기준이 바뀌므로 막는다.
+    if (this.tableCells().some((c) => c.row === t.row && c.rowSpan > 1)) return '세로로 병합된 칸이 시작하는 행은 지울 수 없습니다.';
+    this.moveCaretAway(t, 'row');
+    this.ydoc.transact(() => tops.deleteRow(this.ydoc, t.tkey, t.rowId), LOCAL);
+    this.undoManager.stopCapturing();
+    return null;
+  }
+
+  /** 커서가 있는 열 지우기 */
+  deleteTableCol(): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    if (t.cols.length <= 1) return '표의 마지막 열은 지울 수 없습니다.';
+    if (this.tableCells().some((c) => c.col === t.col && c.colSpan > 1)) return '가로로 병합된 칸이 시작하는 열은 지울 수 없습니다.';
+    this.moveCaretAway(t, 'col');
+    this.ydoc.transact(() => tops.deleteCol(this.ydoc, t.tkey, t.colId), LOCAL);
+    this.undoManager.stopCapturing();
+    return null;
+  }
+
+  /** 지울 행·열에서 커서를 이웃 칸으로 옮긴다 (없으면 표가 든 문단으로). */
+  private moveCaretAway(t: NonNullable<ReturnType<Editor['tableContext']>>, what: 'row' | 'col'): void {
+    const { ownerId, ctrl } = (() => {
+      const k = parseKey(this.selection().head.key);
+      return k.type === 'cell' ? k : { ownerId: '', ctrl: 0 };
+    })();
+    const candidates =
+      what === 'row'
+        ? [t.rows[t.row + 1], t.rows[t.row - 1]].filter(Boolean).map((r) => cellKey(ownerId, ctrl, r!, t.colId))
+        : [t.cols[t.col + 1], t.cols[t.col - 1]].filter(Boolean).map((c) => cellKey(ownerId, ctrl, t.rowId, c!));
+    for (const key of candidates) {
+      if (this.lists.has(key) && this.rec.ref(key)) {
+        this.setCaret({ key, idx: 0, off: 0 });
+        return;
+      }
+    }
+    const sec = this.rec.ref(this.selection().head.key)?.sec ?? 0;
+    const idx = this.rec.indexOf(bodyKey(sec), ownerId);
+    this.setCaret({ key: bodyKey(sec), idx: Math.max(0, idx), off: 0 });
   }
 
   // ── 다른 참여자 ─────────────────────────────────────────────

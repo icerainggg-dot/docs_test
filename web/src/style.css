@@ -1141,3 +1141,40 @@ table.users tr.inactive td {
 .admin .add-user label.inline {
   margin: 0 4px;
 }
+
+/* ── 표 메뉴 ── */
+.table-btn {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);
+}
+.menu[hidden] {
+  display: none;
+}
+.menu button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ink);
+}
+.menu button:hover,
+.menu button:focus-visible {
+  background: var(--bg);
+}
+.menu button.danger {
+  color: var(--danger);
+}

@@ -36,7 +36,7 @@ export function renderHwpx(baseBytes: Uint8Array, ydoc: Y.Doc): RenderResult {
   try {
     const reopened = openDocument(bytes);
     try {
-      const check = new Reconciler(reopened, ydoc);
+      const check = new Reconciler(reopened, ydoc, { savedFromY: true });
       diffs.push(...check.verify().map((d) => ({ ...d, stage: 'reopen' as const })));
     } finally {
       reopened.free();

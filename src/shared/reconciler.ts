@@ -15,8 +15,8 @@ import type * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS } from './hwp-adapter.ts';
 import type { ListRef, TextAttrs } from './hwp-adapter.ts';
-import { getLists, scanDocument, parseKey, isBodyKey, paraId, paraText, paraCs, textDelta } from './model.ts';
-import type { DeltaInsert, Lists, Para } from './model.ts';
+import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, paraId, paraText, paraCs, textDelta } from './model.ts';
+import type { DeltaInsert, Lists, Para, Tables } from './model.ts';
 
 /** listKey → 바뀐 문단 id 들 (null 이면 리스트 전체) */
 export type Changes = Map<string, Set<string> | null>;
@@ -29,6 +29,12 @@ export interface FmtRun {
 
 interface AttrRun extends FmtRun {
   attrs: TextAttrs;
+}
+
+/** rHWP 표의 현재 모습: 행·열 id 순서 */
+interface TableMirror {
+  rows: string[];
+  cols: string[];
 }
 
 /** rHWP 문서의 현재 모습: 문단 id 순서와 문단별 서식 구간 */
@@ -98,34 +104,105 @@ export class Reconciler {
   readonly adapter: HwpAdapter;
   readonly ydoc: Y.Doc;
   readonly lists: Lists;
+  readonly tables: Tables;
   /** listKey → rHWP 문서의 현재 모습 */
   readonly mirror = new Map<string, Mirror>();
+  /** tableKey → rHWP 표의 현재 행·열 id 순서 */
+  readonly tableMirror = new Map<string, TableMirror>();
   readonly warnings: string[] = [];
+  /** tableKey → ("행,열" → 칸 번호). 표 구조가 바뀌면 지운다. */
+  private readonly cellIndex = new Map<string, Map<string, number>>();
 
-  constructor(hwpDoc: HwpDocument, ydoc: Y.Doc) {
+  /**
+   * @param opts.savedFromY hwpDoc 이 이 Y 상태로 저장한 파일이면 true. 표의 행·열이 이미 Y 와 같으므로
+   *   원본 번호(r0, k0 …) 대신 Y 의 행·열 id 를 붙인다 (저장 검사용).
+   */
+  constructor(hwpDoc: HwpDocument, ydoc: Y.Doc, opts: { savedFromY?: boolean } = {}) {
     this.adapter = new HwpAdapter(hwpDoc);
     this.ydoc = ydoc;
     this.lists = getLists(ydoc);
-    for (const l of scanDocument(this.adapter)) {
+    this.tables = getTables(ydoc);
+    const scan = scanDocument(this.adapter);
+    const rename = new Map<string, string>();
+    for (const t of scan.tables) {
+      const ty = opts.savedFromY ? this.tables.get(t.key) : undefined;
+      const rows = ty ? tableRows(ty) : [];
+      const cols = ty ? tableCols(ty) : [];
+      if (ty && rows.length === t.rows.length && cols.length === t.cols.length) {
+        const { ownerId, ctrl } = parseTableKey(t.key);
+        t.rows.forEach((r, i) => t.cols.forEach((c, j) => rename.set(cellKey(ownerId, ctrl, r, c), cellKey(ownerId, ctrl, rows[i]!, cols[j]!))));
+        this.tableMirror.set(t.key, { rows, cols });
+      } else {
+        this.tableMirror.set(t.key, { rows: [...t.rows], cols: [...t.cols] });
+      }
+    }
+    for (const l of scan.lists) {
       const fmt = new Map<string, FmtRun[]>();
       for (const p of l.paras) {
         fmt.set(p.id, p.runs.filter((r) => r.len > 0).map((r) => ({ len: r.len, k: fmtKey({ cs: r.cs }) })));
       }
-      this.mirror.set(l.key, { ids: l.paras.map((p) => p.id), fmt });
+      this.mirror.set(rename.get(l.key) ?? l.key, { ids: l.paras.map((p) => p.id), fmt });
     }
   }
 
-  /** listKey → rHWP 위치. 표를 품은 문단이 없어졌으면 null. */
-  ref(key: string): ListRef | null {
-    const k = parseKey(key);
-    if (k.type === 'body') return bodyRef(k.sec);
+  /** 표를 품은 본문 문단의 지금 위치 */
+  private ownerPos(ownerId: string): { sec: number; idx: number } | null {
     for (const [bk, m] of this.mirror) {
       const b = parseKey(bk);
       if (b.type !== 'body') continue;
-      const idx = m.ids.indexOf(k.ownerId);
-      if (idx >= 0) return cellRef(b.sec, idx, k.ctrl, k.cell);
+      const idx = m.ids.indexOf(ownerId);
+      if (idx >= 0) return { sec: b.sec, idx };
     }
     return null;
+  }
+
+  /** 표의 ("행,열" → 칸 번호) */
+  private cells(tkey: string): Map<string, number> | null {
+    const hit = this.cellIndex.get(tkey);
+    if (hit) return hit;
+    const { ownerId, ctrl } = parseTableKey(tkey);
+    const at = this.ownerPos(ownerId);
+    const dims = at ? this.adapter.tableDims(at.sec, at.idx, ctrl) : null;
+    if (!at || !dims) return null;
+    const map = new Map<string, number>();
+    for (let i = 0; i < dims.cellCount; i++) {
+      const info = this.adapter.cellInfo(at.sec, at.idx, ctrl, i);
+      map.set(`${info.row},${info.col}`, i);
+    }
+    this.cellIndex.set(tkey, map);
+    return map;
+  }
+
+  /** listKey → rHWP 위치. 표를 품은 문단이나 칸이 없어졌으면 null. */
+  ref(key: string): ListRef | null {
+    const k = parseKey(key);
+    if (k.type === 'body') return bodyRef(k.sec);
+    if (k.type !== 'cell') return null;
+    const tkey = tableKey(k.ownerId, k.ctrl);
+    const tm = this.tableMirror.get(tkey);
+    const at = this.ownerPos(k.ownerId);
+    if (!tm || !at) return null;
+    const row = tm.rows.indexOf(k.rowId);
+    const col = tm.cols.indexOf(k.colId);
+    if (row < 0 || col < 0) return null;
+    const idx = this.cells(tkey)?.get(`${row},${col}`);
+    return idx === undefined ? null : cellRef(at.sec, at.idx, k.ctrl, idx);
+  }
+
+  /** rHWP 칸 위치 → listKey (화면에서 누른 칸 찾기) */
+  cellKeyAt(sec: number, ownerIdx: number, ctrl: number, cell: number): string | null {
+    const ownerId = this.ids(bodyKey(sec))[ownerIdx];
+    if (ownerId === undefined) return null;
+    const tm = this.tableMirror.get(tableKey(ownerId, ctrl));
+    if (!tm) return null;
+    try {
+      const info = this.adapter.cellInfo(sec, ownerIdx, ctrl, cell);
+      const rowId = tm.rows[info.row];
+      const colId = tm.cols[info.col];
+      return rowId && colId ? cellKey(ownerId, ctrl, rowId, colId) : null;
+    } catch {
+      return null;
+    }
   }
 
   ids(key: string): string[] {
@@ -139,6 +216,7 @@ export class Reconciler {
   /** 모든 리스트를 Y 상태와 맞춘다 (처음 열 때, 저장 워커). */
   syncAll(): void {
     const changes: Changes = new Map();
+    for (const key of this.tables.keys()) changes.set(key, null);
     for (const key of this.lists.keys()) changes.set(key, null);
     this.sync(changes);
   }
@@ -146,12 +224,93 @@ export class Reconciler {
   /** @returns rHWP 문서가 바뀌었는지 */
   sync(changes: Changes): boolean {
     let touched = false;
-    // 셀의 위치는 본문 문단 번호에 달려 있으므로 본문을 먼저 맞춘다.
-    const keys = [...changes.keys()].sort((a, b) => Number(isBodyKey(b)) - Number(isBodyKey(a)));
-    for (const key of keys) {
+    // 칸의 위치는 본문 문단 번호와 표 구조에 달려 있으므로 본문 → 표 구조 → 칸 차례로 맞춘다.
+    // 표 구조를 맞추다 새로 생긴 칸은 changes 에 더해지므로 칸 목록은 그 뒤에 다시 읽는다.
+    for (const key of [...changes.keys()].filter(isBodyKey)) {
+      if (this.syncList(key, changes.get(key) ?? null)) touched = true;
+    }
+    for (const key of [...changes.keys()].filter((k) => k.startsWith('t|'))) {
+      if (this.syncTable(key, changes)) touched = true;
+    }
+    for (const key of [...changes.keys()].filter((k) => !isBodyKey(k) && !k.startsWith('t|'))) {
       if (this.syncList(key, changes.get(key) ?? null)) touched = true;
     }
     return touched;
+  }
+
+  /** 표의 행·열을 Y 상태와 같게 만든다. 새로 생긴 칸은 changes 에 넣어 내용도 맞추게 한다. */
+  private syncTable(tkey: string, changes: Changes): boolean {
+    const ty = this.tables.get(tkey);
+    const tm = this.tableMirror.get(tkey);
+    if (!ty || !tm) return false;
+    const { ownerId, ctrl } = parseTableKey(tkey);
+    const at = this.ownerPos(ownerId);
+    if (!at || !this.adapter.tableDims(at.sec, at.idx, ctrl)) return false;
+    const a = this.adapter;
+    const before = new Set(this.cellKeysOf(tkey));
+    let touched = false;
+
+    // 새것을 먼저 넣고(앞에 있는 이웃 뒤에), 없어진 것을 나중에 지운다. 그래야 표가 비지 않는다.
+    // 모두가 동시에 남은 행을 다 지워 Y 쪽이 비면 rHWP 표에는 하나를 남긴다(표는 행·열이 하나는 있어야 한다).
+    const apply = (cur: string[], want: string[], del: (i: number) => void, ins: (i: number, after: boolean) => void, what: string): void => {
+      const wanted = new Set(want);
+      let prev = -1; // 바로 앞 target 원소의 cur 위치
+      for (const id of want) {
+        const at = cur.indexOf(id);
+        if (at >= 0) {
+          prev = at;
+          continue;
+        }
+        if (prev < 0) {
+          ins(0, false);
+          cur.splice(0, 0, id);
+          prev = 0;
+        } else {
+          ins(prev, true);
+          cur.splice(prev + 1, 0, id);
+          prev += 1;
+        }
+        touched = true;
+      }
+      for (let i = cur.length - 1; i >= 0; i--) {
+        if (wanted.has(cur[i]!) || cur.length === 1) continue;
+        del(i);
+        cur.splice(i, 1);
+        touched = true;
+      }
+      if (want.length && cur.join('|') !== want.join('|')) this.warnings.push(`표 ${what} 순서 불일치: ${tkey}`);
+    };
+    apply(tm.rows, tableRows(ty), (i) => a.deleteRow(at.sec, at.idx, ctrl, i), (i, below) => a.insertRow(at.sec, at.idx, ctrl, i, below), '행');
+    apply(tm.cols, tableCols(ty), (i) => a.deleteCol(at.sec, at.idx, ctrl, i), (i, right) => a.insertCol(at.sec, at.idx, ctrl, i, right), '열');
+    if (!touched) return false;
+
+    // 칸 대응표 고치기: 없어진 칸은 지우고, 새 칸은 빈 문단 하나로 등록한 뒤 내용을 맞추게 한다.
+    this.cellIndex.delete(tkey);
+    const after = new Set(this.cellKeysOf(tkey));
+    for (const key of before) if (!after.has(key)) this.mirror.delete(key);
+    for (const key of after) {
+      if (before.has(key)) continue;
+      const id = `${key}p0`;
+      this.mirror.set(key, { ids: [id], fmt: new Map([[id, []]]) });
+      changes.set(key, null);
+    }
+    return true;
+  }
+
+  /** rHWP 표의 지금 칸들의 열쇠 */
+  private cellKeysOf(tkey: string): string[] {
+    const tm = this.tableMirror.get(tkey);
+    const cells = this.cells(tkey);
+    if (!tm || !cells) return [];
+    const { ownerId, ctrl } = parseTableKey(tkey);
+    const out: string[] = [];
+    for (const rc of cells.keys()) {
+      const [r, c] = rc.split(',').map(Number) as [number, number];
+      const rowId = tm.rows[r];
+      const colId = tm.cols[c];
+      if (rowId && colId) out.push(cellKey(ownerId, ctrl, rowId, colId));
+    }
+    return out;
   }
 
   private syncList(key: string, changedIds: Set<string> | null): boolean {
@@ -301,8 +460,20 @@ export function collectChanges(events: Y.YEvent<Y.AbstractType<unknown>>[], into
   const first = events[0];
   if (!first) return into;
   const lists = getLists(first.transaction.doc);
+  const tables = getTables(first.transaction.doc);
   for (const ev of events) {
     let t: Y.AbstractType<unknown> | null = ev.target;
+    // 표 구조가 바뀜: 표 열쇠를 넣는다.
+    let up: Y.AbstractType<unknown> | null = t;
+    while (up && up.parent && up.parent !== tables) up = up.parent as Y.AbstractType<unknown>;
+    if (t === tables || (up && up.parent === tables)) {
+      if (t === tables) for (const key of ev.keys.keys()) into.set(key, null);
+      else {
+        const key = up!._item?.parentSub;
+        if (key) into.set(key, null);
+      }
+      continue;
+    }
     if (t === lists) {
       // 리스트 자체가 생기거나 없어짐
       for (const key of ev.keys.keys()) into.set(key, null);

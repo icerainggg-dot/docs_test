@@ -1,6 +1,6 @@
 import * as Y from 'yjs';
 import { initRhwp, openDocument, HwpDocument } from '../../src/shared/rhwp-node.ts';
-import { seedYDoc, getLists, bodyKey, paraText } from '../../src/shared/model.ts';
+import { seedYDoc, getLists, getTables, bodyKey, paraText } from '../../src/shared/model.ts';
 import type { Lists, ParaList } from '../../src/shared/model.ts';
 import { Reconciler, collectChanges } from '../../src/shared/reconciler.ts';
 
@@ -62,6 +62,7 @@ export function makePeer(base: Uint8Array, update: Uint8Array): Peer {
   rec.syncAll();
   const lists = getLists(ydoc);
   lists.observeDeep((events) => rec.sync(collectChanges(events)));
+  getTables(ydoc).observeDeep((events) => rec.sync(collectChanges(events)));
   return { ydoc, hwp, rec, lists, body: list(lists, bodyKey(0)) };
 }
 
@@ -72,11 +73,17 @@ export function list(lists: Lists, key: string): ParaList {
   return l;
 }
 
-/** 표 셀 리스트 (cell 번호로) */
-export function cellList(peer: Peer, cell: number): ParaList {
-  const key = [...peer.lists.keys()].find((k) => k.startsWith('c|') && k.endsWith(`|${cell}`));
+/** 견본 2x2 표의 칸 열쇠 (cell 번호 = 행*2 + 열) */
+export function cellKeyOf(peer: Pick<Peer, 'lists'>, cell: number): string {
+  const suffix = `|r${Math.floor(cell / 2)}|k${cell % 2}`;
+  const key = [...peer.lists.keys()].find((k) => k.startsWith('c|') && k.endsWith(suffix));
   if (!key) throw new Error(`셀 ${cell} 이(가) 없습니다.`);
-  return list(peer.lists, key);
+  return key;
+}
+
+/** 견본 2x2 표의 셀 리스트 (cell 번호로) */
+export function cellList(peer: Peer, cell: number): ParaList {
+  return list(peer.lists, cellKeyOf(peer, cell));
 }
 
 /** 문단 idx 의 글자 */

@@ -3,7 +3,9 @@
 //   - WS    : Hocuspocus(Yjs) 동기화 — 같은 포트의 WebSocket 업그레이드, 문서 권한 확인(보기 권한은 읽기 전용)
 //   - 저장  : 편집이 멈추면 원본 + Y 상태로 파일을 다시 만들어 저장
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
@@ -13,7 +15,7 @@ import * as Y from 'yjs';
 import { unzipSync } from 'fflate';
 import { Server } from '@hocuspocus/server';
 import { initRhwp, openDocument, blankHwpx } from '../src/shared/rhwp-node.ts';
-import { seedYDoc } from '../src/shared/model.ts';
+import { seedYDoc, upgradeTables, getLists, parseKey } from '../src/shared/model.ts';
 import { parseXlsx } from '../src/shared/xlsx/parse.ts';
 import { blankXlsx } from '../src/shared/xlsx/write.ts';
 import type { WorkbookModel } from '../src/shared/xlsx/types.ts';
@@ -46,9 +48,23 @@ export interface ServerOptions {
   maxDebounce?: number;
   /** 누구나 스스로 가입할 수 있는지 (기본: 환경변수 SIGNUP 이 closed 가 아니면 가능) */
   signup?: boolean;
-  /** HTTPS 에서만 로그인 쿠키를 보낸다 (기본: 환경변수 COOKIE_SECURE=1) */
+  /** HTTPS 에서만 로그인 쿠키를 보낸다 (기본: HTTPS 로 서비스하거나 환경변수 COOKIE_SECURE=1 이면) */
   secureCookie?: boolean;
+  /**
+   * HTTPS 인증서·개인 키 (PEM). 주면 HTTPS(와 wss) 로만 서비스한다.
+   * 기본: 환경변수 TLS_CERT_FILE, TLS_KEY_FILE 의 파일
+   */
+  tls?: { cert: string | Buffer; key: string | Buffer } | null;
+  /** HTTPS 일 때 이 포트로 들어온 HTTP 요청을 HTTPS 로 넘긴다 (기본: 환경변수 HTTP_REDIRECT_PORT) */
+  httpRedirectPort?: number | null;
   log?: Logger;
+}
+
+/** 환경변수의 인증서 파일을 읽는다. */
+function tlsFromEnv(env: NodeJS.ProcessEnv = process.env): ServerOptions['tls'] {
+  if (!env.TLS_CERT_FILE && !env.TLS_KEY_FILE) return null;
+  if (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE) throw new Error('TLS_CERT_FILE 과 TLS_KEY_FILE 을 함께 지정하세요.');
+  return { cert: readFileSync(env.TLS_CERT_FILE), key: readFileSync(env.TLS_KEY_FILE) };
 }
 
 export interface CoeditServer {
@@ -59,6 +75,7 @@ export interface CoeditServer {
   folders: FolderStore;
   org: OrgStore;
   access: Access;
+  readonly redirectPort: number | null;
   listen(port?: number, host?: string): Promise<number>;
   close(): Promise<void>;
 }
@@ -99,7 +116,9 @@ export async function createServer({
   debounce = 2000,
   maxDebounce = 10000,
   signup = process.env.SIGNUP !== 'closed',
-  secureCookie = process.env.COOKIE_SECURE === '1',
+  tls = tlsFromEnv(),
+  secureCookie = process.env.COOKIE_SECURE === '1' || !!tls,
+  httpRedirectPort = process.env.HTTP_REDIRECT_PORT ? Number(process.env.HTTP_REDIRECT_PORT) : null,
   log = console,
 }: ServerOptions = {}): Promise<CoeditServer> {
   await initRhwp();
@@ -180,6 +199,18 @@ export async function createServer({
   const app = express();
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
+  // 보안 머리글. HTTPS 로 들어온 요청에는 앞으로도 HTTPS 로만 오라고 알린다(HSTS).
+  app.use((req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'same-origin',
+      'X-Frame-Options': 'DENY',
+      'Content-Security-Policy':
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    });
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+    next();
+  });
   app.use('/api', checkOrigin);
   app.use('/api/auth', authRouter({ users, signup, secureCookie }));
 
@@ -596,6 +627,18 @@ export async function createServer({
       const update = Store.isId(documentName) ? await store.ydoc(documentName) : null;
       if (!update) throw new Error('문서를 찾을 수 없습니다.');
       Y.applyUpdate(document, update);
+      // 예전 판(표 칸을 칸 번호로 가리키던 때)에 만든 한글 문서는 행·열 id 방식으로 바꾼다.
+      if ([...getLists(document).keys()].some((k) => parseKey(k).type === 'legacy')) {
+        const base = await store.base(documentName);
+        if (base) {
+          const hwp = openDocument(base);
+          try {
+            if (upgradeTables(document, hwp)) log.log(`[변환] ${documentName}: 표 칸 열쇠를 새 방식으로 바꿨습니다.`);
+          } finally {
+            hwp.free();
+          }
+        }
+      }
       return document;
     },
 
@@ -613,6 +656,14 @@ export async function createServer({
   });
   const hocuspocus = server.hocuspocus;
 
+  // HTTPS: Hocuspocus 가 만든 HTTP 서버 대신 같은 처리기를 단 HTTPS 서버를 쓴다 (WebSocket 도 wss 가 된다).
+  if (tls) {
+    const secure = https.createServer({ cert: tls.cert, key: tls.key }, server.requestHandler);
+    for (const listener of server.httpServer.listeners('upgrade')) secure.on('upgrade', listener as (...args: unknown[]) => void);
+    server.httpServer = secure as unknown as http.Server;
+  }
+  let redirect: http.Server | null = null;
+
   return {
     app,
     server,
@@ -626,10 +677,25 @@ export async function createServer({
       // listen(0) 은 0 을 무시하므로 설정에 직접 넣는다 (0 = 빈 포트 자동 선택).
       server.configuration.port = port;
       await server.listen();
-      return (server.httpServer.address() as AddressInfo).port;
+      const actual = (server.httpServer.address() as AddressInfo).port;
+      // HTTP 로 들어오면 같은 주소의 HTTPS 로 넘긴다.
+      if (tls && httpRedirectPort !== null && httpRedirectPort !== undefined) {
+        redirect = http.createServer((req, res) => {
+          const hostname = (req.headers.host ?? 'localhost').replace(/:\d+$/, '');
+          const target = `https://${hostname}${actual === 443 ? '' : `:${actual}`}${req.url ?? '/'}`;
+          res.writeHead(301, { Location: target }).end();
+        });
+        await new Promise<void>((resolve) => redirect!.listen(httpRedirectPort, host, resolve));
+      }
+      return actual;
+    },
+    /** HTTP→HTTPS 넘김 서버의 포트 (없으면 null) */
+    get redirectPort(): number | null {
+      return redirect ? (redirect.address() as AddressInfo).port : null;
     },
     async close() {
       hocuspocus.flushPendingStores();
+      redirect?.close();
       await server.destroy();
     },
   };
@@ -638,7 +704,9 @@ export async function createServer({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const srv = await createServer();
   const port = await srv.listen();
-  console.log(`동시편집 서버: http://localhost:${port}`);
+  const secure = !!process.env.TLS_CERT_FILE;
+  console.log(`동시편집 서버: ${secure ? 'https' : 'http'}://localhost:${port}`);
+  if (!secure) console.log('HTTPS 로 서비스하려면 TLS_CERT_FILE·TLS_KEY_FILE 을 지정하세요 (README 참고).');
   if ((await srv.users.count()) === 0) {
     console.log('아직 계정이 없습니다. 화면에서 가입하면 첫 계정이 관리자가 됩니다. 또는 `node scripts/users.ts add <아이디> <이름> <암호> --admin`');
   }

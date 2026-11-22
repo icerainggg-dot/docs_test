@@ -1,18 +1,23 @@
 // 동시편집 데이터 모델 (Yjs).
 //
-//   ydoc.getMap('lists') : Y.Map<listKey, Y.Array<Para>>
-//   Para                 : Y.Map { id: string, cs?: number, t: Y.Text }
+//   ydoc.getMap('lists')  : Y.Map<listKey, Y.Array<Para>>   — 문단 리스트 (본문, 표 칸)
+//   ydoc.getMap('tables') : Y.Map<tableKey, TableYMap>       — 표 구조 (행·열 id 순서)
+//   Para                  : Y.Map { id: string, cs?: number, t: Y.Text }
+//   TableYMap             : Y.Map { rows: Y.Array<string>, cols: Y.Array<string> }
 //
 // listKey
-//   - 본문 구역  : "s<구역번호>"
-//   - 표 셀      : "c|<표를 품은 문단 id>|<컨트롤 번호>|<셀 번호>"
+//   - 본문 구역 : "s<구역번호>"
+//   - 표 칸     : "c|<표를 품은 문단 id>|<컨트롤 번호>|<행 id>|<열 id>"  (병합 칸은 왼쪽 위 행·열)
+// tableKey      : "t|<표를 품은 문단 id>|<컨트롤 번호>"
+//
+// 행·열 id 는 바뀌지 않는 이름표라서, 누가 행·열을 넣거나 지워도 다른 칸의 열쇠는 그대로다.
+// 원본 표의 행·열은 "r<번호>", "k<번호>", 새로 넣은 것은 임의 문자열이다.
 //
 // Y.Text 의 글자 속성 (TextAttrs)
-//   - cs            : 원본 문서의 글자모양(CharShape) 번호. 모든 참여자가 같은 원본을
-//                     열기 때문에 이 번호만으로 글꼴·크기·색 등이 정확히 복원된다.
+//   - cs            : 원본 문서의 글자모양(CharShape) 번호
 //   - b, i, u, s, col : 동시편집 중에 덧입힌 서식(굵게/기울임/밑줄/취소선/글자색)
 //
-// 문단 id 는 원본 문단이면 "<listKey>p<번호>" 로 결정적이고, 새 문단은 임의 문자열이다.
+// 문단 id 는 원본 문단이면 "<listKey>p<번호>", 새 칸의 첫 문단은 "<listKey>p0", 그 밖의 새 문단은 임의 문자열이다.
 
 import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
@@ -20,10 +25,13 @@ import { HwpAdapter, bodyRef, cellRef } from './hwp-adapter.ts';
 import type { ListRef, ShapeRun, TextAttrs } from './hwp-adapter.ts';
 
 export const LISTS = 'lists';
+export const TABLES = 'tables';
 
 export type Para = Y.Map<string | number | Y.Text>;
 export type ParaList = Y.Array<Para>;
 export type Lists = Y.Map<ParaList>;
+export type TableYMap = Y.Map<Y.Array<string>>;
+export type Tables = Y.Map<TableYMap>;
 
 /** Y.Text delta 의 글자 넣기 연산 */
 export interface DeltaInsert {
@@ -33,16 +41,31 @@ export interface DeltaInsert {
 
 export type ListKey =
   | { type: 'body'; sec: number }
-  | { type: 'cell'; ownerId: string; ctrl: number; cell: number };
+  | { type: 'cell'; ownerId: string; ctrl: number; rowId: string; colId: string }
+  /** 예전 판의 칸 열쇠 (칸 번호) — 서버가 열 때 새 열쇠로 바꾼다 */
+  | { type: 'legacy'; ownerId: string; ctrl: number; cell: number };
 
 export const bodyKey = (sec: number): string => `s${sec}`;
-export const cellKey = (ownerId: string, ctrl: number, cell: number): string => `c|${ownerId}|${ctrl}|${cell}`;
+export const tableKey = (ownerId: string, ctrl: number): string => `t|${ownerId}|${ctrl}`;
+export const cellKey = (ownerId: string, ctrl: number, rowId: string, colId: string): string => `c|${ownerId}|${ctrl}|${rowId}|${colId}`;
 
 export function parseKey(key: string): ListKey {
   if (key[0] === 's') return { type: 'body', sec: Number(key.slice(1)) };
-  const [, ownerId = '', ctrl, cell] = key.split('|');
-  return { type: 'cell', ownerId, ctrl: Number(ctrl), cell: Number(cell) };
+  const parts = key.split('|');
+  if (parts.length === 4) return { type: 'legacy', ownerId: parts[1] ?? '', ctrl: Number(parts[2]), cell: Number(parts[3]) };
+  return { type: 'cell', ownerId: parts[1] ?? '', ctrl: Number(parts[2]), rowId: parts[3] ?? '', colId: parts[4] ?? '' };
 }
+
+export function parseTableKey(key: string): { ownerId: string; ctrl: number } {
+  const [, ownerId = '', ctrl] = key.split('|');
+  return { ownerId, ctrl: Number(ctrl) };
+}
+
+/** 칸 열쇠가 속한 표의 열쇠 */
+export const tableOfCell = (key: string): string | null => {
+  const k = parseKey(key);
+  return k.type === 'cell' ? tableKey(k.ownerId, k.ctrl) : null;
+};
 
 export const isBodyKey = (key: string): boolean => key[0] === 's';
 
@@ -59,13 +82,15 @@ export function textDelta(t: Y.Text): DeltaInsert[] {
   );
 }
 
-export function newParaId(): string {
+export function newId(prefix = 'n'): string {
   const bytes = new Uint8Array(9);
   globalThis.crypto.getRandomValues(bytes);
-  let s = 'n';
+  let s = prefix;
   for (const b of bytes) s += b.toString(36).padStart(2, '0');
   return s;
 }
+
+export const newParaId = (): string => newId('n');
 
 export function makePara(id: string, cs: number | null | undefined, delta?: DeltaInsert[]): Para {
   const m: Para = new Y.Map();
@@ -77,9 +102,26 @@ export function makePara(id: string, cs: number | null | undefined, delta?: Delt
   return m;
 }
 
+/** 새 칸의 빈 문단 리스트 (첫 문단 id 는 정해져 있어 모든 참여자가 같은 것을 만든다) */
+export function emptyCellList(key: string): ParaList {
+  const arr: ParaList = new Y.Array();
+  arr.push([makePara(`${key}p0`, undefined)]);
+  return arr;
+}
+
 export const getLists = (ydoc: Y.Doc): Lists => ydoc.getMap<ParaList>(LISTS);
+export const getTables = (ydoc: Y.Doc): Tables => ydoc.getMap<TableYMap>(TABLES);
+
+export function tableRows(t: TableYMap): string[] {
+  return (t.get('rows')?.toArray() ?? []) as string[];
+}
+
+export function tableCols(t: TableYMap): string[] {
+  return (t.get('cols')?.toArray() ?? []) as string[];
+}
 
 /** Y.Array(문단 리스트)가 속한 listKey */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Y 의 모든 공유 타입을 받는다
 export const keyOfList = (arr: Y.AbstractType<any>): string | null => arr._item?.parentSub ?? null;
 
 export interface ScannedPara {
@@ -94,43 +136,60 @@ export interface ScannedList {
   paras: ScannedPara[];
 }
 
+export interface ScannedTable {
+  key: string;
+  rows: string[];
+  cols: string[];
+}
+
+export interface Scan {
+  lists: ScannedList[];
+  tables: ScannedTable[];
+}
+
+function scanParas(adapter: HwpAdapter, key: string, ref: ListRef): ScannedPara[] {
+  const n = adapter.paraCount(ref);
+  const paras: ScannedPara[] = [];
+  for (let i = 0; i < n; i++) {
+    const len = adapter.paraLen(ref, i);
+    let cs: number | undefined;
+    try {
+      cs = adapter.charProps(ref, i, len).charShapeId;
+    } catch {
+      cs = undefined;
+    }
+    paras.push({ id: `${key}p${i}`, text: adapter.text(ref, i), runs: adapter.runs(ref, i), cs });
+  }
+  return paras;
+}
+
 /**
- * rHWP 문서를 훑어 편집 가능한 문단 리스트를 모두 찾는다.
- * 서버의 초기 상태 만들기(seed)와 각 참여자의 대응표(mirror) 초기화가 같은 결과를
+ * rHWP 문서를 훑어 편집 가능한 문단 리스트와 표를 모두 찾는다.
+ * 서버의 초기 상태 만들기(seed)와 각 참여자의 대응표 초기화가 같은 결과를
  * 내야 하므로 순서와 id 가 결정적이다.
  */
-export function scanDocument(adapter: HwpAdapter): ScannedList[] {
-  const out: ScannedList[] = [];
-  const scanParas = (key: string, ref: ListRef): ScannedPara[] => {
-    const n = adapter.paraCount(ref);
-    const paras: ScannedPara[] = [];
-    for (let i = 0; i < n; i++) {
-      const len = adapter.paraLen(ref, i);
-      let cs: number | undefined;
-      try {
-        cs = adapter.charProps(ref, i, len).charShapeId;
-      } catch {
-        cs = undefined;
-      }
-      paras.push({ id: `${key}p${i}`, text: adapter.text(ref, i), runs: adapter.runs(ref, i), cs });
-    }
-    return paras;
-  };
-
+export function scanDocument(adapter: HwpAdapter): Scan {
+  const lists: ScannedList[] = [];
+  const tables: ScannedTable[] = [];
   const secCount = adapter.sectionCount();
   for (let sec = 0; sec < secCount; sec++) {
     const key = bodyKey(sec);
     const ref = bodyRef(sec);
-    const paras = scanParas(key, ref);
-    out.push({ key, paras });
+    const paras = scanParas(adapter, key, ref);
+    lists.push({ key, paras });
     paras.forEach((para, i) => {
       const ctrls = adapter.controlCount(ref, i);
       for (let c = 0; c < ctrls; c++) {
-        const cells = adapter.tableCellCount(sec, i, c);
-        for (let cell = 0; cell < cells; cell++) {
-          const ckey = cellKey(para.id, c, cell);
+        const dims = adapter.tableDims(sec, i, c);
+        if (!dims) continue;
+        const rows = Array.from({ length: dims.rowCount }, (_, r) => `r${r}`);
+        const cols = Array.from({ length: dims.colCount }, (_, k) => `k${k}`);
+        tables.push({ key: tableKey(para.id, c), rows, cols });
+        for (let cell = 0; cell < dims.cellCount; cell++) {
           try {
-            out.push({ key: ckey, paras: scanParas(ckey, cellRef(sec, i, c, cell)) });
+            const info = adapter.cellInfo(sec, i, c, cell);
+            const ckey = cellKey(para.id, c, rows[info.row]!, cols[info.col]!);
+            lists.push({ key: ckey, paras: scanParas(adapter, ckey, cellRef(sec, i, c, cell)) });
           } catch {
             // 읽을 수 없는 셀은 편집 대상에서 뺀다.
           }
@@ -138,7 +197,7 @@ export function scanDocument(adapter: HwpAdapter): ScannedList[] {
       }
     });
   }
-  return out;
+  return { lists, tables };
 }
 
 export function runsToDelta(text: string, runs: ShapeRun[]): DeltaInsert[] {
@@ -153,18 +212,75 @@ export function runsToDelta(text: string, runs: ShapeRun[]): DeltaInsert[] {
   return delta;
 }
 
+function tableYMap(rows: string[], cols: string[]): TableYMap {
+  const t: TableYMap = new Y.Map();
+  const r = new Y.Array<string>();
+  r.push(rows);
+  const c = new Y.Array<string>();
+  c.push(cols);
+  t.set('rows', r);
+  t.set('cols', c);
+  return t;
+}
+
 /** 원본 HWP/HWPX 문서로부터 Y 문서의 초기 상태를 만든다 (문서당 한 번, 서버에서). */
-export function seedYDoc(ydoc: Y.Doc, hwpDoc: HwpDocument): ScannedList[] {
+export function seedYDoc(ydoc: Y.Doc, hwpDoc: HwpDocument): Scan {
   const scan = scanDocument(new HwpAdapter(hwpDoc));
   ydoc.transact(() => {
     const lists = getLists(ydoc);
-    for (const l of scan) {
+    for (const l of scan.lists) {
       const arr: ParaList = new Y.Array();
       lists.set(l.key, arr);
       arr.push(l.paras.map((p) => makePara(p.id, p.cs, runsToDelta(p.text, p.runs))));
     }
+    const tables = getTables(ydoc);
+    for (const t of scan.tables) tables.set(t.key, tableYMap(t.rows, t.cols));
   }, 'seed');
   return scan;
+}
+
+/**
+ * 예전 판(칸 번호 열쇠)으로 만든 Y 문서를 새 방식(행·열 id 열쇠)으로 바꾼다. 서버가 문서를 열 때 부른다.
+ * 바꿨으면 true.
+ */
+export function upgradeTables(ydoc: Y.Doc, hwpDoc: HwpDocument): boolean {
+  const lists = getLists(ydoc);
+  const legacy = [...lists.keys()].filter((k) => parseKey(k).type === 'legacy');
+  const tables = getTables(ydoc);
+  if (!legacy.length && tables.size) return false;
+  const scan = scanDocument(new HwpAdapter(hwpDoc));
+  if (!legacy.length && !scan.tables.length) return false;
+  const adapter = new HwpAdapter(hwpDoc);
+  ydoc.transact(() => {
+    for (const t of scan.tables) if (!tables.has(t.key)) tables.set(t.key, tableYMap(t.rows, t.cols));
+    // 원본 문단 id 로 원본 문단 번호를 찾는다 (예전 판은 표를 품은 문단을 원본 id 로만 가리켰다).
+    const body = new Map<string, { sec: number; idx: number }>();
+    for (const l of scan.lists) {
+      const k = parseKey(l.key);
+      if (k.type === 'body') l.paras.forEach((p, idx) => body.set(p.id, { sec: k.sec, idx }));
+    }
+    for (const key of legacy) {
+      const k = parseKey(key);
+      if (k.type !== 'legacy') continue;
+      const at = body.get(k.ownerId);
+      const old = lists.get(key);
+      // 지우기 전에 내용을 읽어 둔다.
+      const paras = old ? old.map((p) => ({ id: paraId(p), cs: paraCs(p), delta: textDelta(paraText(p)) })) : [];
+      lists.delete(key);
+      if (!at || !old) continue;
+      let info;
+      try {
+        info = adapter.cellInfo(at.sec, at.idx, k.ctrl, k.cell);
+      } catch {
+        continue;
+      }
+      const nk = cellKey(k.ownerId, k.ctrl, `r${info.row}`, `k${info.col}`);
+      const arr: ParaList = new Y.Array();
+      arr.push(paras.map((p) => makePara(p.id.replace(key, nk), p.cs, p.delta)));
+      lists.set(nk, arr);
+    }
+  }, 'upgrade');
+  return true;
 }
 
 /** 리스트의 문단 텍스트를 문자열 배열로 (검증·시험용) */

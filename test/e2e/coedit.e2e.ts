@@ -8,6 +8,9 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { request as httpsRequest } from 'node:https';
 import { createRequire } from 'node:module';
 import { createServer } from '../../server/index.ts';
 import type { DocMeta } from '../../server/store.ts';
@@ -18,8 +21,13 @@ import { parseXlsx } from '../../src/shared/xlsx/parse.ts';
 // 화면이 자동 시험용으로 window 에 걸어 두는 객체 중 이 시험이 쓰는 부분
 interface E2EEditor {
   list(key: string): { map<T>(fn: (p: { get(k: string): unknown }) => T): T[] };
+  lists: { keys(): IterableIterator<string> };
+  rec: { ref(key: string): { sec: number; parent: number; ctrl: number; cell: number } | null };
   hwpPos(p: { key: string; idx: number; off: number }): { ref: unknown; idx: number; off: number } | null;
-  adapter: { cursorRect(ref: unknown, idx: number, off: number): { pageIndex: number; x: number; y: number; height: number } };
+  adapter: {
+    cursorRect(ref: unknown, idx: number, off: number): { pageIndex: number; x: number; y: number; height: number };
+    tableDims(sec: number, para: number, ctrl: number): { rowCount: number; colCount: number } | null;
+  };
 }
 interface E2ESheet {
   display(sheet: number, row: number, col: number): { text: string };
@@ -80,9 +88,33 @@ const { chromium } = createRequire(import.meta.url)('playwright') as { chromium:
 
 const shots = process.env.SHOTS;
 const dataDir = await mkdtemp(path.join(os.tmpdir(), 'coedit-e2e-'));
-const srv = await createServer({ dataDir, debounce: 100, maxDebounce: 500 });
+// E2E_TLS=1 이면 자체 서명 인증서로 HTTPS·wss 서비스를 시험한다.
+const useTls = process.env.E2E_TLS === '1';
+let tlsOpt: { cert: Buffer; key: Buffer } | null = null;
+if (useTls) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'coedit-e2e-cert-'));
+  const conf = path.join(dir, 'c.cnf');
+  writeFileSync(conf, '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', path.join(dir, 'k.pem'), '-out', path.join(dir, 'c.pem'), '-config', conf], { stdio: 'pipe' });
+  tlsOpt = { cert: readFileSync(path.join(dir, 'c.pem')), key: readFileSync(path.join(dir, 'k.pem')) };
+  await rm(dir, { recursive: true, force: true });
+}
+const srv = await createServer({ dataDir, debounce: 100, maxDebounce: 500, tls: tlsOpt });
 const port = await srv.listen(0, '127.0.0.1');
-const origin = `http://127.0.0.1:${port}`;
+const origin = `${useTls ? 'https' : 'http'}://127.0.0.1:${port}`;
+
+/** 로그인하지 않은 요청 (Node 쪽). HTTPS 면 시험 인증서를 믿는다. */
+function anonStatus(p: string, method = 'GET'): Promise<number> {
+  if (!tlsOpt) return fetch(`${origin}${p}`, { method }).then((r) => r.status);
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest({ host: '127.0.0.1', servername: 'localhost', port, path: p, method, ca: tlsOpt!.cert }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 const browser = await chromium.launch();
 let failed = false;
 
@@ -102,7 +134,8 @@ const waitFor = async (fn: () => boolean | Promise<boolean>, what: string, ms = 
 
 /** 로그인 화면으로 들어온다. */
 async function login(username: string): Promise<Page> {
-  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 }, deviceScaleFactor: shots ? 2 : 1 });
+  // 자체 서명 인증서는 시험 브라우저에서만 받아들인다.
+  const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 }, deviceScaleFactor: shots ? 2 : 1, ignoreHTTPSErrors: useTls });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => {
     failed = true;
@@ -148,23 +181,32 @@ async function openFromList(page: Page, title: string): Promise<void> {
   await page.getByRole('link', { name: title }).click();
 }
 
-const docInfo = async (id: string): Promise<DocMeta> => {
-  const res = await fetch(`${origin}/api/docs`, { headers: {} });
-  void res;
-  return (await srv.store.meta(id))!;
-};
+const docInfo = async (id: string): Promise<DocMeta> => (await srv.store.meta(id))!;
 
 // HWPX 도우미 (page.evaluate 안의 함수는 브라우저에서 돈다)
 const bodyTexts = (page: Page): Promise<string[]> =>
   page.evaluate(() => window.__editor!.list('s0').map((p) => String(p.get('t'))));
-async function clickText(page: Page, idx: number, off: number): Promise<void> {
-  const pt = await page.evaluate(([idx, off]: [number, number]) => {
+/** 표 칸 열쇠 (견본 표의 행·열 번호로, 원본 행·열만) */
+const hwpCellKey = (page: Page, row: number, col: number): Promise<string> =>
+  page.evaluate(([r, c]: [number, number]) => [...window.__editor!.lists.keys()].find((k) => k.endsWith(`|r${r}|k${c}`))!, [row, col] as [number, number]);
+/** 견본 표의 지금 크기 "행x열" */
+const tableShape = (page: Page): Promise<string> =>
+  page.evaluate(() => {
     const ed = window.__editor!;
-    const hp = ed.hwpPos({ key: 's0', idx, off })!;
+    const key = [...ed.lists.keys()].find((k) => k.startsWith('c|'))!;
+    const ref = ed.rec.ref(key)!;
+    const d = ed.adapter.tableDims(ref.sec, ref.parent, ref.ctrl)!;
+    return `${d.rowCount}x${d.colCount}`;
+  });
+
+async function clickText(page: Page, idx: number, off: number, key = 's0'): Promise<void> {
+  const pt = await page.evaluate(([idx, off, key]: [number, number, string]) => {
+    const ed = window.__editor!;
+    const hp = ed.hwpPos({ key, idx, off })!;
     const r = ed.adapter.cursorRect(hp.ref, hp.idx, hp.off);
     const el = document.querySelectorAll('.page')[r.pageIndex]!.getBoundingClientRect();
     return { x: el.left + r.x + 0.5, y: el.top + r.y + r.height / 2 };
-  }, [idx, off] as [number, number]);
+  }, [idx, off, key] as [number, number, string]);
   await page.mouse.click(pt.x, pt.y);
 }
 
@@ -213,6 +255,29 @@ try {
   await cdp.send('Input.insertText', { text: '한' });
   await garam.keyboard.type('글 ');
   await waitFor(async () => ((await bodyTexts(narae))[2] ?? '').startsWith('한글 '), 'HWPX 한글 입력');
+
+  // 표 편집: 가람이 행을 넣고, 나래가 새 칸에 입력하고, 가람이 열을 지운다.
+  assert.equal(await tableShape(garam), '2x2');
+  assert.equal(await garam.locator('.table-btn').getAttribute('disabled'), '', '표 밖에서는 꺼져 있다');
+  await clickText(garam, 0, 2, await hwpCellKey(garam, 0, 1)); // 홍길동 칸
+  await garam.locator('.table-btn').click();
+  await garam.getByRole('menuitem', { name: '아래에 행 넣기' }).click();
+  await waitFor(async () => (await tableShape(narae)) === '3x2', '상대에게 행 추가가 보인다');
+  const newCell = await narae.evaluate(() => [...window.__editor!.lists.keys()].find((k) => /\|r[0-9a-z]{10,}\|k1$/.test(k))!);
+  await clickText(narae, 0, 0, newCell);
+  await narae.keyboard.type('과장');
+  await waitFor(async () => (await garam.evaluate((k: string) => window.__editor!.list(k).map((p) => String(p.get('t'))).join(''), newCell)) === '과장', '새 칸 입력이 전달된다');
+  await clickText(garam, 0, 0, await hwpCellKey(garam, 0, 0)); // 이름 칸 (첫 열)
+  await garam.locator('.table-btn').click();
+  await garam.getByRole('menuitem', { name: '열 지우기' }).click();
+  await waitFor(async () => (await tableShape(narae)) === '3x1', '열 지우기가 전달된다');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => (await tableShape(narae)) === '3x2', '열 지우기 실행 취소');
+  if (shots) {
+    await mkdir(shots, { recursive: true });
+    await garam.waitForTimeout(300);
+    await garam.screenshot({ path: path.join(shots, '2-hwpx-table.png') });
+  }
   if (shots) {
     await mkdir(shots, { recursive: true });
     await garam.waitForTimeout(300);
@@ -293,8 +358,7 @@ try {
   assert.equal(saved.sheets[0]!.cells.D6?.v, 9250000);
 
   // ── 3) 권한 거두기: 열어 둔 화면이 막힌다 ──
-  const res = await fetch(`${origin}/api/docs/${xlsxId}/shares`, { method: 'PUT' });
-  assert.equal(res.status, 401, '로그인하지 않은 요청은 거절');
+  assert.equal(await anonStatus(`/api/docs/${xlsxId}/shares`, 'PUT'), 401, '로그인하지 않은 요청은 거절');
   // 화면의 공유 창으로 권한을 뺀다.
   await garam.getByRole('button', { name: '공유', exact: true }).click();
   await garam.getByRole('button', { name: '빼기', exact: true }).click();
@@ -303,8 +367,7 @@ try {
   await narae.waitForSelector('.blocker', { timeout: 5000 });
 
   // HWPX 저장본도 확인
-  const hwpxRes = await fetch(`${origin}/api/docs/${hwpxId}/export`, { headers: { cookie: '' } });
-  assert.equal(hwpxRes.status, 401);
+  assert.equal(await anonStatus(`/api/docs/${hwpxId}/export`), 401);
   const hwpxDoc = srv.server.hocuspocus.documents.get(hwpxId);
   if (hwpxDoc) {
     const { renderHwpx } = await import('../../server/saver.ts');
@@ -376,6 +439,8 @@ try {
   await garam.waitForSelector('.org-list >> text=정보화담당관');
   await garam.getByLabel('박다온 부서').selectOption({ label: '　정보화담당관' });
   await waitFor(async () => (await srv.users.get(ids.daon!))?.deptId !== null, '부서 지정');
+  // 부서를 바꾸면 목록을 다시 그리므로, 다시 그려진 뒤에 직위를 넣는다.
+  await waitFor(async () => (await garam.locator('.org-list >> text=1명').count()) === 1, '목록 다시 그리기');
   await garam.getByLabel('박다온 직위').fill('주무관');
   await garam.keyboard.press('Tab');
   await waitFor(async () => (await srv.users.get(ids.daon!))?.title === '주무관', '직위 지정');

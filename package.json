@@ -13,7 +13,9 @@
     "start": "node server/index.ts",
     "test": "node --test \"test/unit/*.test.ts\"",
     "test:e2e": "node test/e2e/coedit.e2e.ts",
-    "typecheck": "tsc -b --noEmit"
+    "typecheck": "tsc -b --noEmit",
+    "cert:dev": "node scripts/dev-cert.ts",
+    "test:e2e:tls": "E2E_TLS=1 node test/e2e/coedit.e2e.ts"
   },
   "dependencies": {
     "@hocuspocus/provider": "^4.8.0",

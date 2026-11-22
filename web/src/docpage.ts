@@ -93,6 +93,61 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     if (!ed.setColor(colorInput.value)) flash('색을 바꿀 글자를 먼저 선택하세요.');
     view.focus();
   });
+  // 표 메뉴: 커서가 표 칸 안에 있을 때만 켜진다.
+  const tableItems: [string, () => string | null][] = [
+    ['위에 행 넣기', () => ed.insertTableRow(false)],
+    ['아래에 행 넣기', () => ed.insertTableRow(true)],
+    ['왼쪽에 열 넣기', () => ed.insertTableCol(false)],
+    ['오른쪽에 열 넣기', () => ed.insertTableCol(true)],
+    ['행 지우기', () => ed.deleteTableRow()],
+    ['열 지우기', () => ed.deleteTableCol()],
+  ];
+  const tableMenu = h('div', { class: 'menu', role: 'menu', hidden: true });
+  const tableBtn = h(
+    'button',
+    { class: 'tool table-btn', title: '표 편집 (커서를 표 칸 안에 두세요)', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onmousedown: keepFocus },
+    '표 ▾',
+  );
+  const closeMenu = (): void => {
+    tableMenu.hidden = true;
+    tableBtn.setAttribute('aria-expanded', 'false');
+  };
+  for (const [label, run] of tableItems) {
+    tableMenu.append(
+      h(
+        'button',
+        {
+          class: label.endsWith('지우기') ? 'danger' : '',
+          role: 'menuitem',
+          type: 'button',
+          onmousedown: keepFocus,
+          onclick: () => {
+            closeMenu();
+            const err = run();
+            if (err) flash(err);
+            view.focus();
+          },
+        },
+        label,
+      ),
+    );
+  }
+  tableBtn.addEventListener('click', () => {
+    if (!tableMenu.hidden) return closeMenu();
+    const r = tableBtn.getBoundingClientRect();
+    tableMenu.style.left = `${Math.min(r.left, window.innerWidth - 180)}px`;
+    tableMenu.style.top = `${r.bottom + 4}px`;
+    tableMenu.hidden = false;
+    tableBtn.setAttribute('aria-expanded', 'true');
+  });
+  const onDocDown = (e: Event): void => {
+    if (!tableMenu.hidden && !tableMenu.contains(e.target as Node) && e.target !== tableBtn) closeMenu();
+  };
+  document.addEventListener('pointerdown', onDocDown);
+  cleanups.push(() => document.removeEventListener('pointerdown', onDocDown));
+  cleanups.push(() => tableMenu.remove());
+  document.body.append(tableMenu);
+
   const zoomLabel = h('span', { class: 'zoom' }, '100%');
   const peersEl = h('div', { class: 'peers', 'aria-label': '함께 편집 중인 사람' });
   const status = statusWidgets(id, collab.provider);
@@ -119,6 +174,8 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     fmtBtn('s', '가', '취소선'),
     colorInput,
     h('span', { class: 'sep' }),
+    ed.readOnly ? null : tableBtn,
+    ed.readOnly ? null : h('span', { class: 'sep' }),
     tool('−', '축소', () => setZoom(view.zoom - 0.1)),
     zoomLabel,
     tool('＋', '확대', () => setZoom(view.zoom + 0.1)),
@@ -149,6 +206,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
       btn.setAttribute('aria-pressed', String(Boolean(state[btn.dataset.attr as FormatAttr])));
     }
     peerAvatars(peersEl, ed.peers());
+    tableBtn.disabled = !ed.tableContext();
   };
   cleanups.push(ed.on(refreshUi));
   refreshUi();
