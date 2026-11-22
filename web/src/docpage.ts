@@ -7,6 +7,7 @@ import { initRhwp, HwpDocument } from './rhwp.ts';
 import { Editor } from './editor/editor.ts';
 import { isBodyKey as isBody } from '../../src/shared/model.ts';
 import { View } from './editor/view.ts';
+import { fontControls } from './fontbar.ts';
 import { bindInput } from './editor/input.ts';
 import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog } from './shell.ts';
 
@@ -80,7 +81,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
         'data-attr': attr,
         onmousedown: keepFocus,
         onclick: () => {
-          if (!ed.toggleFormat(attr)) flash('서식을 바꿀 글자를 먼저 선택하세요.');
+          if (!ed.toggleFormat(attr)) flash('보기 권한으로는 고칠 수 없습니다.');
           view.focus();
         },
       },
@@ -89,11 +90,8 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
   const tool = (label: string, title: string, fn: () => void): HTMLButtonElement =>
     h('button', { class: 'tool', title, 'aria-label': title, onmousedown: keepFocus, onclick: () => { fn(); view.focus(); } }, label);
 
-  const colorInput = h('input', { type: 'color', class: 'tool color', title: '글자 색', 'aria-label': '글자 색', value: '#d9480f' });
-  colorInput.addEventListener('change', () => {
-    if (!ed.setColor(colorInput.value)) flash('색을 바꿀 글자를 먼저 선택하세요.');
-    view.focus();
-  });
+  const fonts = fontControls(ed, view, flash);
+  cleanups.push(fonts.cleanup);
   // 표 메뉴. 항목마다 지금 위치에서 쓸 수 있는지 따로 판단한다.
   type Where = 'body' | 'cell' | 'merged' | 'range';
   const insertTable = async (): Promise<string | null> => {
@@ -211,11 +209,12 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     tool('↶', '실행 취소 (Ctrl+Z)', () => ed.undo()),
     tool('↷', '다시 실행 (Ctrl+Y)', () => ed.redo()),
     h('span', { class: 'sep' }),
+    ...fonts.els,
+    h('span', { class: 'sep' }),
     fmtBtn('b', '가', '굵게 (Ctrl+B)'),
     fmtBtn('i', '가', '기울임 (Ctrl+I)'),
     fmtBtn('u', '가', '밑줄 (Ctrl+U)'),
     fmtBtn('s', '가', '취소선'),
-    colorInput,
     h('span', { class: 'sep' }),
     ed.readOnly ? null : tableBtn,
     ed.readOnly ? null : h('span', { class: 'sep' }),
@@ -231,7 +230,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
   );
 
   if (ed.readOnly) {
-    for (const el of toolbar.querySelectorAll<HTMLButtonElement | HTMLInputElement>('.tool[data-attr], .tool.color, .tool[title^="실행"], .tool[title^="다시"]')) el.disabled = true;
+    for (const el of toolbar.querySelectorAll<HTMLButtonElement | HTMLInputElement>('.tool[data-attr], .tool[title^="실행"], .tool[title^="다시"]')) el.disabled = true;
   }
 
   message.remove();
@@ -248,6 +247,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     for (const btn of toolbar.querySelectorAll<HTMLButtonElement>('[data-attr]')) {
       btn.setAttribute('aria-pressed', String(Boolean(state[btn.dataset.attr as FormatAttr])));
     }
+    fonts.refresh();
     peerAvatars(peersEl, ed.peers());
     tableBtn.disabled = !where().length;
   };

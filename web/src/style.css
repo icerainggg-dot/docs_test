@@ -219,14 +219,20 @@ input {
   padding: 6px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
-  overflow-x: auto;
+  row-gap: 4px;
   flex: none;
+}
+/* 좁은 화면에서는 도구가 다음 줄로 넘어간다 (가로로 숨지 않게). 넓으면 제목 칸이 줄어든다. */
+@media (max-width: 1100px) {
+  .toolbar {
+    flex-wrap: wrap;
+  }
 }
 .toolbar .sep {
   width: 1px;
   height: 22px;
   background: var(--line);
-  margin: 0 6px;
+  margin: 0 4px;
   flex: none;
 }
 .toolbar .grow {
@@ -266,12 +272,94 @@ input {
 .fmt-s {
   text-decoration: line-through;
 }
-.tool.color {
-  padding: 2px;
-  width: 32px;
+.tool.font-family,
+.tool.font-size {
+  border-color: var(--line);
+  background: var(--panel);
+  padding: 0 6px;
+  font: inherit;
+  font-size: 13px;
+  cursor: auto;
+}
+.tool.font-family {
+  width: 124px;
+}
+.tool.font-size {
+  width: 52px;
+  text-align: right;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.tool.font-size::-webkit-inner-spin-button,
+.tool.font-size::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.tool.size-step {
+  min-width: 28px;
+  padding: 0 4px;
+  font-size: 14px;
+}
+.tool.size-step sup {
+  font-size: 10px;
+  margin-left: 1px;
+}
+.split {
+  display: inline-flex;
+  flex: none;
+}
+.tool.color-apply {
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 6px;
+  border-radius: 6px 0 0 6px;
+}
+.tool.color-more {
+  min-width: 18px;
+  padding: 0 3px;
+  border-radius: 0 6px 6px 0;
+  font-size: 10px;
+}
+.color-a {
+  line-height: 1;
+  font-weight: 600;
+}
+.color-bar {
+  width: 18px;
+  height: 4px;
+  border-radius: 1px;
+  outline: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+}
+.color-menu {
+  min-width: 0;
+}
+.swatches {
+  display: grid;
+  grid-template-columns: repeat(4, 28px);
+  gap: 4px;
+  padding: 4px;
+}
+.menu button.swatch {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 4px;
+  outline: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+}
+.menu button.swatch:hover,
+.menu button.swatch:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.color-native {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
 }
 .title {
-  flex: 0 1 240px;
+  flex: 0 1 200px;
   min-width: 100px;
   padding: 5px 8px;
   border: 1px solid transparent;

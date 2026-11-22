@@ -27,9 +27,33 @@ export interface TextAttrs {
   u?: boolean | null;
   s?: boolean | null;
   col?: string | null;
+  /** 글꼴 이름 (모든 언어에 같은 글꼴) */
+  ff?: string | null;
+  /** 글자 크기 — HWPUNIT(1pt = 100). 예: 1000 = 10pt */
+  fs?: number | null;
 }
 
-export type OverlayKey = 'b' | 'i' | 'u' | 's' | 'col';
+export type OverlayKey = 'b' | 'i' | 'u' | 's' | 'col' | 'ff' | 'fs';
+
+/** 글자 크기 한도 (pt). 한/글과 같게 1~4096pt */
+export const FONT_SIZE_MIN = 1;
+export const FONT_SIZE_MAX = 4096;
+/** 글꼴 이름 최대 길이 (한/글 글꼴 이름 칸) */
+export const FONT_NAME_MAX = 64;
+
+/** 덧입힌 서식 값이 올바른지 (다른 참여자가 보낸 값도 이것으로 거른다) */
+export function validOverlay(key: OverlayKey, v: unknown): boolean {
+  switch (key) {
+    case 'col':
+      return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
+    case 'ff':
+      return typeof v === 'string' && v.trim().length > 0 && v.length <= FONT_NAME_MAX && !/[\u0000-\u001f\u007f]/.test(v);
+    case 'fs':
+      return typeof v === 'number' && Number.isInteger(v) && v >= FONT_SIZE_MIN * 100 && v <= FONT_SIZE_MAX * 100;
+    default:
+      return typeof v === 'boolean';
+  }
+}
 
 /** 글자모양 구간 */
 export interface ShapeRun {
@@ -99,6 +123,9 @@ export interface CharProps {
   underline: boolean;
   strikethrough: boolean;
   textColor: string;
+  fontFamily: string;
+  /** HWPUNIT (1pt = 100) */
+  fontSize: number;
 }
 
 /** rHWP 에 넘기는 글자 서식 */
@@ -108,6 +135,9 @@ interface FormatProps {
   underline?: boolean;
   strikethrough?: boolean;
   textColor?: string;
+  fontSize?: number;
+  /** 글꼴 이름. HwpAdapter.applyFormat 이 문서의 글꼴 번호(fontId)로 바꿔 넘긴다. */
+  fontName?: string;
 }
 
 const NONE = 0xffffffff;
@@ -124,6 +154,8 @@ const OVERLAY_PROPS: Record<OverlayKey, keyof FormatProps> = {
   u: 'underline',
   s: 'strikethrough',
   col: 'textColor',
+  ff: 'fontName',
+  fs: 'fontSize',
 };
 export const OVERLAY_KEYS = Object.keys(OVERLAY_PROPS) as OverlayKey[];
 
@@ -131,7 +163,7 @@ export function overlayToProps(attrs: TextAttrs): FormatProps | null {
   let props: Record<string, unknown> | null = null;
   for (const k of OVERLAY_KEYS) {
     const v = attrs[k];
-    if (v !== undefined && v !== null) (props ??= {})[OVERLAY_PROPS[k]] = v;
+    if (v !== undefined && v !== null && validOverlay(k, v)) (props ??= {})[OVERLAY_PROPS[k]] = k === 'ff' ? (v as string).trim() : v;
   }
   return props as FormatProps | null;
 }
@@ -237,7 +269,10 @@ export class HwpAdapter {
   }
 
   applyFormat(ref: ListRef, i: number, start: number, end: number, props: FormatProps): void {
-    const json = JSON.stringify(props);
+    const { fontName, ...rest } = props;
+    // 글꼴은 이름으로 들고 다니고, 문서마다 다른 글꼴 번호는 여기서 찾는다(없으면 문서의 글꼴 목록에 더함).
+    const fontId = fontName ? this.doc.findOrCreateFontId(fontName) : -1;
+    const json = JSON.stringify(fontId >= 0 ? { ...rest, fontId } : rest);
     if (isBody(ref)) this.doc.applyCharFormat(ref.sec, i, start, end, json);
     else this.doc.applyCharFormatInCellByPath(ref.sec, ref.parent, this.path(ref, i), start, end, json);
   }

@@ -32,6 +32,12 @@ export function bindInput(editor: Editor, view: View): void {
       case 'a':
         editor.selectAll();
         return true;
+      case ']':
+        editor.stepFontSize(1);
+        return true;
+      case '[':
+        editor.stepFontSize(-1);
+        return true;
       default:
         return false; // 복사·붙여넣기 등은 브라우저 기본 동작 → 아래 이벤트로 처리
     }

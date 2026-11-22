@@ -28,6 +28,7 @@ interface E2EEditor {
     cursorRect(ref: unknown, idx: number, off: number): { pageIndex: number; x: number; y: number; height: number };
     tableDims(sec: number, para: number, ctrl: number): { rowCount: number; colCount: number; cellCount: number } | null;
     cellSize(sec: number, para: number, ctrl: number, cell: number): { width: number; height: number };
+    charProps(ref: unknown, idx: number, off: number): { fontFamily: string; fontSize: number; textColor: string };
   };
 }
 interface E2ESheet {
@@ -275,6 +276,41 @@ try {
   await cdp.send('Input.insertText', { text: '한' });
   await garam.keyboard.type('글 ');
   await waitFor(async () => ((await bodyTexts(narae))[2] ?? '').startsWith('한글 '), 'HWPX 한글 입력');
+
+  // 글꼴·크기·색: 가람이 고른 글자에 입히면 나래 문서에도 그대로
+  const lookAt = (page: Page, idx: number, off: number): Promise<string> =>
+    page.evaluate(([idx, off]: [number, number]) => {
+      const ed = window.__editor!;
+      const hp = ed.hwpPos({ key: 's0', idx, off })!;
+      const c = ed.adapter.charProps(hp.ref, hp.idx, hp.off);
+      return `${c.fontFamily}/${c.fontSize / 100}/${c.textColor}`;
+    }, [idx, off] as [number, number]);
+  await clickText(garam, 1, 0);
+  await clickText(garam, 1, 3, 's0', true); // "나래:" 고르기
+  await garam.locator('select.font-family').selectOption({ label: '굴림' });
+  await garam.locator('input.font-size').fill('18');
+  await garam.keyboard.press('Enter');
+  await garam.locator('.color-more').click();
+  await garam.getByRole('menuitem', { name: '파랑', exact: true }).click();
+  await waitFor(async () => (await lookAt(narae, 1, 1)) === '굴림/18/#0070c0', '글꼴·크기·색이 상대 문서에 반영된다');
+  assert.notEqual((await lookAt(narae, 1, 4)).split('/')[0], '굴림', '고르지 않은 글자는 그대로');
+  assert.equal(await garam.evaluate(() => (document.querySelector('input.font-size') as HTMLInputElement).value), '18');
+  assert.equal(await garam.evaluate(() => (document.querySelector('select.font-family') as HTMLSelectElement).value), '굴림', '도구 모음이 지금 글꼴을 보여 준다');
+  // 커서만 두고 서식을 정한 뒤 입력하면 새 글자만 그 서식 (색 버튼은 마지막 색=파랑)
+  await clickText(garam, 1, ((await bodyTexts(garam))[1] ?? '').length);
+  await garam.locator('input.font-size').fill('24');
+  await garam.keyboard.press('Enter');
+  await garam.locator('.color-apply').click();
+  await garam.keyboard.type('!');
+  await waitFor(async () => ((await bodyTexts(narae))[1] ?? '').endsWith('!'), '서식 정한 뒤 입력');
+  const endOff = ((await bodyTexts(narae))[1] ?? '').length - 1;
+  await waitFor(async () => (await lookAt(narae, 1, endOff)).endsWith('/24/#0070c0'), '새 글자에 정한 크기·색');
+  // Ctrl+] 로 고른 글자를 한 단계 크게
+  await clickText(garam, 1, endOff);
+  await clickText(garam, 1, endOff + 1, 's0', true);
+  await garam.keyboard.press('Control+]');
+  await waitFor(async () => (await lookAt(narae, 1, endOff)).endsWith('/28/#0070c0'), 'Ctrl+] 로 크게');
+  if (shots) await garam.screenshot({ path: path.join(shots, 'font-toolbar.png') });
 
   // 표 편집: 가람이 행을 넣고, 나래가 새 칸에 입력하고, 가람이 열을 지운다.
   assert.equal(await tableShape(garam), '2x2');

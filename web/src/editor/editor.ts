@@ -9,12 +9,16 @@ import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, p
 import type { Tables } from '../../../src/shared/model.ts';
 import * as tops from '../../../src/shared/table-ops.ts';
 import type { Lists, ParaList } from '../../../src/shared/model.ts';
+import { validOverlay, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../../../src/shared/hwp-adapter.ts';
 import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef } from '../../../src/shared/hwp-adapter.ts';
 import * as ops from '../../../src/shared/ops.ts';
 
 const { LOCAL } = ops;
 const NONE = 0xffffffff;
 const COMPOSE_DEFER_MAX_MS = 2000;
+
+/** 글자 크기 목록 (pt) — 도구 모음과 크게/작게 단계 */
+export const SIZE_CHOICES = [8, 9, 10, 10.5, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 60, 72];
 
 /** 편집 위치: 어느 리스트의 몇째 문단, 몇째 글자 */
 export interface EdPos {
@@ -23,6 +27,19 @@ export interface EdPos {
   off: number;
   /** 문단 id (알고 있으면) */
   id?: string;
+}
+
+export interface FormatState {
+  b: boolean;
+  i: boolean;
+  u: boolean;
+  s: boolean;
+  /** 글꼴 이름 (모르면 '') */
+  font: string;
+  /** 글자 크기 pt (모르면 0) */
+  size: number;
+  /** 글자 색 #rrggbb */
+  color: string;
 }
 
 export interface Selection {
@@ -90,6 +107,8 @@ export class Editor {
   cellSel: { tkey: string; r1: number; c1: number; r2: number; c2: number } | null = null;
   /** 보기 권한: 커서와 선택은 되지만 고칠 수 없다 (서버도 편집을 받지 않는다) */
   readOnly = false;
+  /** 고른 글자 없이 커서만 있을 때 고른 서식. 다음에 입력하는 글자에 입힌다(커서를 옮기면 사라짐). */
+  pending: TextAttrs | null = null;
 
   private sel: { anchor: Y.RelativePosition; head: Y.RelativePosition } | null = null;
   private lastHead: EdPos | null = null;
@@ -253,6 +272,7 @@ export class Editor {
   setSelection(anchor: EdPos, head: EdPos, { keepX = false }: { keepX?: boolean } = {}): void {
     if (anchor.key !== head.key) anchor = head;
     this.cellSel = null;
+    this.pending = null;
     this.sel = { anchor: this.toRel(anchor), head: this.toRel(head) };
     this.lastHead = head;
     if (!keepX) this.preferredX = -1;
@@ -357,9 +377,12 @@ export class Editor {
     const s = this.selection();
     const key = s.start.key;
     const list = this.list(key);
+    const pending = this.pending;
     const p = this.transact(() => {
       const at = s.collapsed ? s.start : this.deleteSelectionIn(s);
-      return ops.insertLines(list, at.idx, at.off, text);
+      const para = list.get(at.idx);
+      const attrs = pending && para ? { ...ops.attrsAt(para, at.off), ...pending } : undefined;
+      return ops.insertLines(list, at.idx, at.off, text, attrs);
     });
     this.setCaret({ key, ...p });
   }
@@ -418,39 +441,130 @@ export class Editor {
     }
   }
 
-  /** 덧입힌 서식 켬/끔. 예: toggleFormat('b') */
-  toggleFormat(attr: Exclude<OverlayKey, 'col'>): boolean {
+  /**
+   * 서식을 입힌다. 글자를 골랐으면 그 글자에, 표 칸들을 골랐으면 그 칸들의 모든 글자에,
+   * 커서만 있으면 다음에 입력할 글자에. 고칠 수 없으면 false.
+   */
+  applyAttrs(attrs: TextAttrs): boolean {
+    if (this.readOnly) return false;
+    for (const [k, v] of Object.entries(attrs)) if (v !== null && !validOverlay(k as OverlayKey, v)) return false;
+    const cs = this.cellSel;
+    if (cs) {
+      const keys = this.cellKeysIn(cs);
+      this.undoManager.stopCapturing(); // 서식 변경은 앞선 입력과 따로 실행 취소되게 한다
+      this.transact(() => {
+        for (const key of keys) {
+          const list = this.lists.get(key);
+          if (list?.length) ops.formatRange(list, 0, 0, list.length - 1, this.textLen(key, list.length - 1), attrs);
+        }
+      });
+      this.undoManager.stopCapturing();
+      this.emit('selection');
+      return true;
+    }
     const s = this.selection();
-    if (s.collapsed || this.readOnly) return false;
+    if (s.collapsed) {
+      this.pending = { ...this.pending, ...attrs };
+      this.emit('selection');
+      return true;
+    }
     const list = this.list(s.start.key);
-    const on = !ops.rangeHasAttr(list, s.start.idx, s.start.off, s.end.idx, s.end.off, attr, true);
-    this.undoManager.stopCapturing(); // 서식 변경은 앞선 입력과 따로 실행 취소되게 한다
-    this.transact(() => ops.formatRange(list, s.start.idx, s.start.off, s.end.idx, s.end.off, { [attr]: on }));
+    this.undoManager.stopCapturing();
+    this.transact(() => ops.formatRange(list, s.start.idx, s.start.off, s.end.idx, s.end.off, attrs));
     this.undoManager.stopCapturing();
     this.emit('selection');
     return true;
   }
 
-  setColor(color: string): boolean {
-    const s = this.selection();
-    if (s.collapsed || this.readOnly) return false;
-    const list = this.list(s.start.key);
-    this.undoManager.stopCapturing();
-    this.transact(() => ops.formatRange(list, s.start.idx, s.start.off, s.end.idx, s.end.off, { col: color }));
-    this.undoManager.stopCapturing();
-    return true;
+  /** 고른 칸 범위 안의 칸 열쇠들 (합친 칸은 왼쪽 위 칸 하나) */
+  private cellKeysIn(cs: NonNullable<Editor['cellSel']>): string[] {
+    const t = this.tables.get(cs.tkey);
+    if (!t) return [];
+    const [, ownerId = '', ctrl] = cs.tkey.split('|');
+    const rows = tableRows(t);
+    const cols = tableCols(t);
+    const keys: string[] = [];
+    for (let r = cs.r1; r <= cs.r2; r++) {
+      for (let c = cs.c1; c <= cs.c2; c++) {
+        const key = cellKey(ownerId, Number(ctrl), rows[r]!, cols[c]!);
+        if (this.lists.has(key)) keys.push(key);
+      }
+    }
+    return keys;
   }
 
-  /** 선택 영역의 서식 상태 (도구 모음 표시용) */
-  formatState(): Record<'b' | 'i' | 'u' | 's', boolean> {
+  /** 덧입힌 서식 켬/끔. 예: toggleFormat('b') */
+  toggleFormat(attr: 'b' | 'i' | 'u' | 's'): boolean {
+    if (this.readOnly) return false;
+    return this.applyAttrs({ [attr]: !this.formatState()[attr] });
+  }
+
+  /** 글자 색 (#rrggbb) */
+  setColor(color: string): boolean {
+    return this.applyAttrs({ col: color.toLowerCase() });
+  }
+
+  /** 글꼴 이름 */
+  setFont(name: string): boolean {
+    return this.applyAttrs({ ff: name.trim() });
+  }
+
+  /** 글자 크기 (pt, 0.1pt 단위로 반올림) */
+  setFontSize(pt: number): boolean {
+    if (!Number.isFinite(pt)) return false;
+    return this.applyAttrs({ fs: Math.round(pt * 10) * 10 });
+  }
+
+  /** 글자 크기를 목록의 다음(1)/이전(-1) 크기로. 목록 밖이면 1pt 씩. (Ctrl+] / Ctrl+[) */
+  stepFontSize(d: 1 | -1): boolean {
+    const cur = this.formatState().size || 10;
+    const next = d > 0 ? (SIZE_CHOICES.find((x) => x > cur + 0.01) ?? cur + 1) : ([...SIZE_CHOICES].reverse().find((x) => x < cur - 0.01) ?? cur - 1);
+    return this.setFontSize(Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, next)));
+  }
+
+  /** 선택 영역(없으면 커서 앞 글자)의 서식 상태 (도구 모음 표시용) */
+  formatState(): FormatState {
     const s = this.selection();
-    const list = this.list(s.start.key);
+    // 칸들을 골랐으면 첫 칸의 처음 글자를 본다.
+    const first = this.cellSel ? this.cellKeysIn(this.cellSel)[0] : undefined;
+    const key = first ?? s.start.key;
+    const list = this.list(key);
+    const ranged = !first && !s.collapsed;
+    const pos: EdPos = first ? { key, idx: 0, off: 0 } : ranged ? s.start : s.head;
     const at = (attr: 'b' | 'i' | 'u' | 's'): boolean => {
-      if (!s.collapsed) return ops.rangeHasAttr(list, s.start.idx, s.start.off, s.end.idx, s.end.off, attr, true);
-      const p = list.get(s.head.idx);
-      return p ? ops.attrsAt(p, s.head.off)[attr] === true : false;
+      if (this.pending?.[attr] !== undefined && this.pending[attr] !== null) return this.pending[attr] === true;
+      if (ranged) return ops.rangeHasAttr(list, s.start.idx, s.start.off, s.end.idx, s.end.off, attr, true);
+      const p = list.get(pos.idx);
+      return p ? ops.attrsAt(p, pos.off)[attr] === true : false;
     };
-    return { b: at('b'), i: at('i'), u: at('u'), s: at('s') };
+    // 글꼴·크기·색은 rHWP 가 실제로 그리는 값 (원본 글자모양 + 덧입힌 서식)
+    let font = '';
+    let size = 0;
+    let color = '#000000';
+    const hp = this.hwpPos(pos);
+    if (hp) {
+      try {
+        const len = this.adapter.paraLen(hp.ref, hp.idx);
+        // 커서 자리에서는 앞 글자의 서식을 따른다 (입력하면 그 서식이 되므로).
+        const off = ranged || first ? hp.off : Math.max(0, hp.off - 1);
+        const cp = this.adapter.charProps(hp.ref, hp.idx, Math.min(off, Math.max(0, len - 1)));
+        font = cp.fontFamily;
+        size = cp.fontSize / 100;
+        color = cp.textColor;
+      } catch {
+        /* 아직 반영되지 않은 문단 */
+      }
+    }
+    const pd = this.pending;
+    return {
+      b: at('b'),
+      i: at('i'),
+      u: at('u'),
+      s: at('s'),
+      font: pd?.ff ?? font,
+      size: pd?.fs ? pd.fs / 100 : size,
+      color: pd?.col ?? color,
+    };
   }
 
   undo(): void {
@@ -499,7 +613,7 @@ export class Editor {
     this.composition = {
       start: this.toRel(head, -1),
       len: 0,
-      attrs: p ? ops.attrsAt(p, head.off) : {},
+      attrs: { ...(p ? ops.attrsAt(p, head.off) : {}), ...this.pending },
     };
   }
 

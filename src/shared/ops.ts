@@ -165,14 +165,15 @@ export function rangeText(list: ParaList, i1: number, o1: number, i2: number, o2
 }
 
 /** 여러 줄 텍스트 붙여넣기 */
-export function insertLines(list: ParaList, idx: number, off: number, text: string): Pos {
+/** 여러 줄 글자를 넣는다. attrs 를 주면 그 서식으로(없으면 앞 글자 서식을 따른다). */
+export function insertLines(list: ParaList, idx: number, off: number, text: string, attrs?: TextAttrs): Pos {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   let pos: Pos = { idx, off };
   lines.forEach((line, n) => {
     if (n > 0) pos = splitPara(list, pos.idx, pos.off);
     // 제어 문자는 문단에 넣을 수 없다 (탭은 허용).
     const clean = line.replace(/[\u0000-\u0008\u000b-\u001f]/g, '');
-    if (clean) pos = insertText(list, pos.idx, pos.off, clean);
+    if (clean) pos = insertText(list, pos.idx, pos.off, clean, attrs);
   });
   return pos;
 }
