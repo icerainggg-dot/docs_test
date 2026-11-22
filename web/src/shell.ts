@@ -150,3 +150,51 @@ export function statusWidgets(id: string, provider: HocuspocusProvider): { conn:
   void poll();
   return { conn, save, stop: () => clearInterval(timer) };
 }
+
+export interface FormField {
+  name: string;
+  label: string;
+  value: string;
+  type?: 'number' | 'text';
+  min?: number;
+  max?: number;
+  step?: number;
+  hint?: string;
+}
+
+/** 작은 입력 창. 확인하면 입력값을, 닫으면 null 을 돌려준다. */
+export function formDialog(title: string, fields: FormField[], submit = '확인'): Promise<Record<string, string> | null> {
+  return new Promise((resolve) => {
+    const dialog = h('dialog', { class: 'share form-dialog', 'aria-label': title });
+    const inputs = fields.map((f) =>
+      h('input', {
+        name: f.name,
+        id: `fd-${f.name}`,
+        type: f.type ?? 'text',
+        value: f.value,
+        min: f.min !== undefined ? String(f.min) : null,
+        max: f.max !== undefined ? String(f.max) : null,
+        step: f.step !== undefined ? String(f.step) : null,
+      }),
+    );
+    let result: Record<string, string> | null = null;
+    const form = h(
+      'form',
+      { method: 'dialog' },
+      h('h2', {}, title),
+      ...fields.map((f, i) => h('div', { class: 'field' }, h('label', { for: `fd-${f.name}` }, f.label), inputs[i]!, f.hint ? h('p', { class: 'hint' }, f.hint) : null)),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', value: 'cancel', type: 'button', onclick: () => dialog.close() }, '취소'), h('button', { class: 'btn primary', value: 'ok' }, submit)),
+    );
+    form.addEventListener('submit', () => {
+      result = Object.fromEntries(inputs.map((el) => [el.name, el.value]));
+    });
+    dialog.append(form);
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      resolve(result);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    inputs[0]?.select();
+  });
+}

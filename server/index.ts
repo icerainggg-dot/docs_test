@@ -15,7 +15,7 @@ import * as Y from 'yjs';
 import { unzipSync } from 'fflate';
 import { Server } from '@hocuspocus/server';
 import { initRhwp, openDocument, blankHwpx } from '../src/shared/rhwp-node.ts';
-import { seedYDoc, upgradeTables, getLists, parseKey } from '../src/shared/model.ts';
+import { seedYDoc, upgradeTables, needsUpgrade } from '../src/shared/model.ts';
 import { parseXlsx } from '../src/shared/xlsx/parse.ts';
 import { blankXlsx } from '../src/shared/xlsx/write.ts';
 import type { WorkbookModel } from '../src/shared/xlsx/types.ts';
@@ -628,7 +628,7 @@ export async function createServer({
       if (!update) throw new Error('문서를 찾을 수 없습니다.');
       Y.applyUpdate(document, update);
       // 예전 판(표 칸을 칸 번호로 가리키던 때)에 만든 한글 문서는 행·열 id 방식으로 바꾼다.
-      if ([...getLists(document).keys()].some((k) => parseKey(k).type === 'legacy')) {
+      if (needsUpgrade(document)) {
         const base = await store.base(documentName);
         if (base) {
           const hwp = openDocument(base);

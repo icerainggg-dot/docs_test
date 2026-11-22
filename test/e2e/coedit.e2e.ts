@@ -22,11 +22,12 @@ import { parseXlsx } from '../../src/shared/xlsx/parse.ts';
 interface E2EEditor {
   list(key: string): { map<T>(fn: (p: { get(k: string): unknown }) => T): T[] };
   lists: { keys(): IterableIterator<string> };
-  rec: { ref(key: string): { sec: number; parent: number; ctrl: number; cell: number } | null };
+  rec: { ref(key: string): { sec: number; parent: number; ctrl: number; cell: number } | null; ids(key: string): string[] };
   hwpPos(p: { key: string; idx: number; off: number }): { ref: unknown; idx: number; off: number } | null;
   adapter: {
     cursorRect(ref: unknown, idx: number, off: number): { pageIndex: number; x: number; y: number; height: number };
-    tableDims(sec: number, para: number, ctrl: number): { rowCount: number; colCount: number } | null;
+    tableDims(sec: number, para: number, ctrl: number): { rowCount: number; colCount: number; cellCount: number } | null;
+    cellSize(sec: number, para: number, ctrl: number, cell: number): { width: number; height: number };
   };
 }
 interface E2ESheet {
@@ -74,7 +75,7 @@ interface Page {
   screenshot(opts: { path: string }): Promise<unknown>;
   context(): BrowserContext;
   mouse: { click(x: number, y: number, opts?: { clickCount?: number }): Promise<void>; dblclick(x: number, y: number): Promise<void> };
-  keyboard: { type(text: string, opts?: { delay?: number }): Promise<void>; press(key: string): Promise<void> };
+  keyboard: { type(text: string, opts?: { delay?: number }): Promise<void>; press(key: string): Promise<void>; down(key: string): Promise<void>; up(key: string): Promise<void> };
 }
 interface BrowserContext {
   newPage(): Promise<Page>;
@@ -199,7 +200,19 @@ const tableShape = (page: Page): Promise<string> =>
     return `${d.rowCount}x${d.colCount}`;
   });
 
-async function clickText(page: Page, idx: number, off: number, key = 's0'): Promise<void> {
+/** 본문의 표들 "문단번호:행x열(칸수)" */
+const tablesOf = (page: Page): Promise<string[]> =>
+  page.evaluate(() => {
+    const ed = window.__editor!;
+    const out: string[] = [];
+    ed.rec.ids('s0').forEach((_, i) => {
+      const d = ed.adapter.tableDims(0, i, 0);
+      if (d) out.push(`${i}:${d.rowCount}x${d.colCount}(${d.cellCount})`);
+    });
+    return out;
+  });
+
+async function clickText(page: Page, idx: number, off: number, key = 's0', shift = false): Promise<void> {
   const pt = await page.evaluate(([idx, off, key]: [number, number, string]) => {
     const ed = window.__editor!;
     const hp = ed.hwpPos({ key, idx, off })!;
@@ -207,7 +220,14 @@ async function clickText(page: Page, idx: number, off: number, key = 's0'): Prom
     const el = document.querySelectorAll('.page')[r.pageIndex]!.getBoundingClientRect();
     return { x: el.left + r.x + 0.5, y: el.top + r.y + r.height / 2 };
   }, [idx, off, key] as [number, number, string]);
+  if (shift) await page.keyboard.down('Shift');
   await page.mouse.click(pt.x, pt.y);
+  if (shift) await page.keyboard.up('Shift');
+}
+
+async function tableMenu(page: Page, item: string): Promise<void> {
+  await page.locator('.table-btn').click();
+  await page.getByRole('menuitem', { name: item }).click();
 }
 
 // XLSX 도우미
@@ -258,7 +278,11 @@ try {
 
   // 표 편집: 가람이 행을 넣고, 나래가 새 칸에 입력하고, 가람이 열을 지운다.
   assert.equal(await tableShape(garam), '2x2');
-  assert.equal(await garam.locator('.table-btn').getAttribute('disabled'), '', '표 밖에서는 꺼져 있다');
+  await garam.locator('.table-btn').click();
+  assert.equal(await garam.getByRole('menuitem', { name: '위에 행 넣기' }).getAttribute('disabled'), '', '표 밖에서는 행 넣기가 꺼져 있다');
+  assert.equal(await garam.getByRole('menuitem', { name: '표 넣기…' }).getAttribute('disabled'), null, '본문에서는 표 넣기가 켜져 있다');
+  await garam.keyboard.press('Escape');
+  await garam.locator('.table-btn').click();
   await clickText(garam, 0, 2, await hwpCellKey(garam, 0, 1)); // 홍길동 칸
   await garam.locator('.table-btn').click();
   await garam.getByRole('menuitem', { name: '아래에 행 넣기' }).click();
@@ -273,6 +297,45 @@ try {
   await waitFor(async () => (await tableShape(narae)) === '3x1', '열 지우기가 전달된다');
   await garam.keyboard.press('Control+z');
   await waitFor(async () => (await tableShape(narae)) === '3x2', '열 지우기 실행 취소');
+
+  // 칸 합치기: 첫 행의 두 칸을 Shift+누르기로 골라 합친다 → 나누기
+  await clickText(garam, 0, 0, await hwpCellKey(garam, 0, 0));
+  await clickText(garam, 0, 0, await hwpCellKey(garam, 0, 1), true);
+  await garam.waitForSelector('.overlay .sel.cells');
+  await tableMenu(garam, '칸 합치기');
+  await waitFor(async () => ((await tablesOf(narae))[0] ?? '').endsWith('3x2(5)'), '상대에게 칸 합치기가 보인다');
+  const merged = await narae.evaluate((k: string) => window.__editor!.list(k).map((p) => String(p.get('t'))).join('/'), await hwpCellKey(narae, 0, 0));
+  assert.equal(merged, '이름/홍길동', '합친 칸에 두 칸 내용이 모인다');
+  await tableMenu(garam, '칸 나누기');
+  await waitFor(async () => ((await tablesOf(narae))[0] ?? '').endsWith('3x2(6)'), '칸 나누기');
+
+  // 칸 크기: 첫 열 너비를 50mm 로
+  await clickText(garam, 0, 0, await hwpCellKey(garam, 1, 0));
+  await tableMenu(garam, '칸 크기…');
+  await garam.getByLabel('열 너비 (mm)').fill('50');
+  await garam.getByRole('button', { name: '바꾸기' }).click();
+  const width = (page: Page, key: string): Promise<number> =>
+    page.evaluate((k: string) => {
+      const ed = window.__editor!;
+      const r = ed.rec.ref(k)!;
+      return ed.adapter.cellSize(r.sec, r.parent, r.ctrl, r.cell).width;
+    }, key);
+  await waitFor(async () => Math.abs((await width(narae, await hwpCellKey(narae, 1, 0))) - 14173) < 5, '열 너비가 상대에게도');
+
+  // 표 넣기 → 표 지우기
+  const tablesBefore = await tablesOf(narae);
+  await clickText(garam, 3, 0); // 본문 끝 문단
+  await tableMenu(garam, '표 넣기…');
+  await garam.getByLabel('행 수').fill('2');
+  await garam.getByLabel('열 수').fill('4');
+  await garam.getByRole('button', { name: '넣기' }).click();
+  await waitFor(async () => (await tablesOf(narae)).length === tablesBefore.length + 1, '새 표가 상대에게 보인다');
+  assert.ok((await tablesOf(narae)).some((t) => t.endsWith('2x4(8)')));
+  await garam.keyboard.type('새 표');
+  await waitFor(async () => (await narae.evaluate(() => [...window.__editor!.lists.keys()].filter((k) => k.startsWith('c|')).map((k) => window.__editor!.list(k).map((p) => String(p.get('t'))).join('')))).includes('새 표'), '새 표 칸 입력');
+  garam.once('dialog', (d) => void d.accept());
+  await tableMenu(garam, '표 지우기');
+  await waitFor(async () => (await tablesOf(narae)).length === tablesBefore.length, '표 지우기가 상대에게도');
   if (shots) {
     await mkdir(shots, { recursive: true });
     await garam.waitForTimeout(300);

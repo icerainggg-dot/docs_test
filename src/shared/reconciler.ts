@@ -15,7 +15,7 @@ import type * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS } from './hwp-adapter.ts';
 import type { ListRef, TextAttrs } from './hwp-adapter.ts';
-import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, paraId, paraText, paraCs, textDelta } from './model.ts';
+import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, paraId, paraText, paraCs, textDelta } from './model.ts';
 import type { DeltaInsert, Lists, Para, Tables } from './model.ts';
 
 /** listKey → 바뀐 문단 id 들 (null 이면 리스트 전체) */
@@ -30,6 +30,16 @@ export interface FmtRun {
 interface AttrRun extends FmtRun {
   attrs: TextAttrs;
 }
+
+/** 표 안의 사각 범위 (행·열 번호, 끝 포함) */
+interface Rect {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+const overlaps = (x: Rect, y: Rect): boolean => !(x.r2 < y.r1 || x.r1 > y.r2 || x.c2 < y.c1 || x.c1 > y.c2);
 
 /** rHWP 표의 현재 모습: 행·열 id 순서 */
 interface TableMirror {
@@ -217,7 +227,10 @@ export class Reconciler {
   syncAll(): void {
     const changes: Changes = new Map();
     for (const key of this.tables.keys()) changes.set(key, null);
+    for (const key of this.tableMirror.keys()) changes.set(key, null);
     for (const key of this.lists.keys()) changes.set(key, null);
+    // Y 에서 지워졌지만 원본에는 있는 칸도 살핀다 (빈 칸으로 맞춘다).
+    for (const key of this.mirror.keys()) changes.set(key, null);
     this.sync(changes);
   }
 
@@ -238,27 +251,50 @@ export class Reconciler {
     return touched;
   }
 
-  /** 표의 행·열을 Y 상태와 같게 만든다. 새로 생긴 칸은 changes 에 넣어 내용도 맞추게 한다. */
+  /** 표를 Y 상태와 같게 만든다 (넣기·지우기, 행·열, 합친 칸, 크기). 새로 생긴 칸은 changes 에 넣어 내용도 맞추게 한다. */
   private syncTable(tkey: string, changes: Changes): boolean {
     const ty = this.tables.get(tkey);
-    const tm = this.tableMirror.get(tkey);
-    if (!ty || !tm) return false;
     const { ownerId, ctrl } = parseTableKey(tkey);
     const at = this.ownerPos(ownerId);
-    if (!at || !this.adapter.tableDims(at.sec, at.idx, ctrl)) return false;
     const a = this.adapter;
-    const before = new Set(this.cellKeysOf(tkey));
-    let touched = false;
+    const prefix = `c|${ownerId}|${ctrl}|`;
 
-    // 새것을 먼저 넣고(앞에 있는 이웃 뒤에), 없어진 것을 나중에 지운다. 그래야 표가 비지 않는다.
+    // 표 지우기
+    if (!ty) {
+      if (!this.tableMirror.has(tkey)) return false;
+      if (at && a.tableDims(at.sec, at.idx, ctrl)) a.deleteTable(at.sec, at.idx, ctrl);
+      for (const key of [...this.mirror.keys()]) if (key.startsWith(prefix)) this.mirror.delete(key);
+      this.tableMirror.delete(tkey);
+      this.cellIndex.delete(tkey);
+      return true;
+    }
+    if (!at) return false;
+    let touched = false;
+    let tm = this.tableMirror.get(tkey);
+
+    // 표 넣기: 표를 품을 빈 문단에 만든다.
+    if (!tm) {
+      const rows = tableRows(ty);
+      const cols = tableCols(ty);
+      if (!rows.length || !cols.length) return false;
+      if (!a.tableDims(at.sec, at.idx, ctrl)) a.createTable(at.sec, at.idx, rows.length, cols.length);
+      tm = { rows: [...rows], cols: [...cols] };
+      this.tableMirror.set(tkey, tm);
+      this.cellIndex.delete(tkey);
+      touched = true;
+    }
+    if (!a.tableDims(at.sec, at.idx, ctrl)) return touched;
+    const before = new Set([...this.mirror.keys()].filter((k) => k.startsWith(prefix)));
+
+    // 행·열: 새것을 먼저 넣고(앞에 있는 이웃 뒤에), 없어진 것을 나중에 지운다. 그래야 표가 비지 않는다.
     // 모두가 동시에 남은 행을 다 지워 Y 쪽이 비면 rHWP 표에는 하나를 남긴다(표는 행·열이 하나는 있어야 한다).
     const apply = (cur: string[], want: string[], del: (i: number) => void, ins: (i: number, after: boolean) => void, what: string): void => {
       const wanted = new Set(want);
       let prev = -1; // 바로 앞 target 원소의 cur 위치
       for (const id of want) {
-        const at = cur.indexOf(id);
-        if (at >= 0) {
-          prev = at;
+        const pos = cur.indexOf(id);
+        if (pos >= 0) {
+          prev = pos;
           continue;
         }
         if (prev < 0) {
@@ -271,25 +307,111 @@ export class Reconciler {
           prev += 1;
         }
         touched = true;
+        this.cellIndex.delete(tkey);
       }
       for (let i = cur.length - 1; i >= 0; i--) {
         if (wanted.has(cur[i]!) || cur.length === 1) continue;
         del(i);
         cur.splice(i, 1);
         touched = true;
+        this.cellIndex.delete(tkey);
       }
       if (want.length && cur.join('|') !== want.join('|')) this.warnings.push(`표 ${what} 순서 불일치: ${tkey}`);
     };
     apply(tm.rows, tableRows(ty), (i) => a.deleteRow(at.sec, at.idx, ctrl, i), (i, below) => a.insertRow(at.sec, at.idx, ctrl, i, below), '행');
     apply(tm.cols, tableCols(ty), (i) => a.deleteCol(at.sec, at.idx, ctrl, i), (i, right) => a.insertCol(at.sec, at.idx, ctrl, i, right), '열');
+
+    // 합친 칸: Y 의 목록(열쇠 순서, 겹치면 앞의 것만)과 rHWP 의 합친 칸을 맞춘다.
+    const specs = tableMerges(ty);
+    if (specs) {
+      const want: Rect[] = [];
+      for (const m of specs) {
+        const r1 = tm.rows.indexOf(m.r);
+        const c1 = tm.cols.indexOf(m.c);
+        if (r1 < 0 || c1 < 0) continue;
+        const r2 = Math.max(r1, tm.rows.indexOf(m.r2));
+        const c2 = Math.max(c1, tm.cols.indexOf(m.c2));
+        if (r2 === r1 && c2 === c1) continue;
+        const rect = { r1, c1, r2, c2 };
+        if (want.some((w) => overlaps(w, rect))) continue;
+        want.push(rect);
+      }
+      const current = (): Rect[] => {
+        const out: Rect[] = [];
+        for (let i = 0; i < (a.tableDims(at.sec, at.idx, ctrl)?.cellCount ?? 0); i++) {
+          const c = a.cellInfo(at.sec, at.idx, ctrl, i);
+          if (c.rowSpan > 1 || c.colSpan > 1) out.push({ r1: c.row, c1: c.col, r2: c.row + c.rowSpan - 1, c2: c.col + c.colSpan - 1 });
+        }
+        return out;
+      };
+      const same = (x: Rect, y: Rect): boolean => x.r1 === y.r1 && x.c1 === y.c1 && x.r2 === y.r2 && x.c2 === y.c2;
+      for (const cur of current()) {
+        if (want.some((w) => same(w, cur))) continue;
+        a.splitCell(at.sec, at.idx, ctrl, cur.r1, cur.c1);
+        this.cellIndex.delete(tkey);
+        touched = true;
+      }
+      for (const w of want) {
+        if (current().some((c) => same(c, w))) continue;
+        // 합칠 범위에 걸친 다른 합친 칸이 남아 있으면 먼저 나눈다.
+        for (const c of current()) if (overlaps(c, w)) a.splitCell(at.sec, at.idx, ctrl, c.r1, c.c1);
+        a.mergeCells(at.sec, at.idx, ctrl, w.r1, w.c1, w.r2, w.c2);
+        this.cellIndex.delete(tkey);
+        touched = true;
+        // rHWP 는 합쳐진 칸들의 내용을 왼쪽 위 칸에 이어 붙인다. 왼쪽 위 칸을 원래 문단만 남기고, 내용은 Y 에서 다시 맞춘다.
+        const topKey = cellKey(ownerId, ctrl, tm.rows[w.r1]!, tm.cols[w.c1]!);
+        const m = this.mirror.get(topKey);
+        const ref = this.ref(topKey);
+        if (m && ref) {
+          for (let i = a.paraCount(ref) - 1; i >= m.ids.length; i--) a.removePara(ref, i);
+          changes.set(topKey, null);
+        }
+      }
+    }
+
+    // 칸 크기: Y 에 적힌 열 너비·행 높이로 맞춘다. 그 열(행)에 걸친 칸을 모두 같은 만큼 늘이거나 줄인다.
+    const widths = tableSizes(ty, 'widths');
+    const heights = tableSizes(ty, 'heights');
+    if (widths.size || heights.size) {
+      const dims = a.tableDims(at.sec, at.idx, ctrl);
+      const cells = Array.from({ length: dims?.cellCount ?? 0 }, (_, i) => ({ i, ...a.cellInfo(at.sec, at.idx, ctrl, i), ...a.cellSize(at.sec, at.idx, ctrl, i) }));
+      const delta = new Map<number, { cellIdx: number; widthDelta?: number; heightDelta?: number }>();
+      const add = (i: number, k: 'widthDelta' | 'heightDelta', d: number): void => {
+        const e = delta.get(i) ?? { cellIdx: i };
+        e[k] = (e[k] ?? 0) + d;
+        delta.set(i, e);
+      };
+      for (const [colId, w] of widths) {
+        const c = tm.cols.indexOf(colId);
+        const base = cells.find((x) => x.col === c && x.colSpan === 1);
+        if (c < 0 || !base || Math.abs(base.width - w) < 3) continue;
+        for (const x of cells) if (x.col <= c && c < x.col + x.colSpan) add(x.i, 'widthDelta', w - base.width);
+      }
+      for (const [rowId, h] of heights) {
+        const r = tm.rows.indexOf(rowId);
+        const base = cells.find((x) => x.row === r && x.rowSpan === 1);
+        if (r < 0 || !base || Math.abs(base.height - h) < 3) continue;
+        for (const x of cells) if (x.row <= r && r < x.row + x.rowSpan) add(x.i, 'heightDelta', h - base.height);
+      }
+      if (delta.size) {
+        a.resizeCells(at.sec, at.idx, ctrl, [...delta.values()]);
+        touched = true;
+      }
+    }
     if (!touched) return false;
 
-    // 칸 대응표 고치기: 없어진 칸은 지우고, 새 칸은 빈 문단 하나로 등록한 뒤 내용을 맞추게 한다.
+    // 칸 대응표 고치기: 없어진 칸은 지우고, 새 칸은 rHWP 쪽을 빈 문단 하나로 정리해 등록한 뒤 내용을 Y 에서 맞춘다.
     this.cellIndex.delete(tkey);
     const after = new Set(this.cellKeysOf(tkey));
     for (const key of before) if (!after.has(key)) this.mirror.delete(key);
     for (const key of after) {
       if (before.has(key)) continue;
+      const ref = this.ref(key);
+      if (ref) {
+        for (let i = a.paraCount(ref) - 1; i >= 1; i--) a.removePara(ref, i);
+        const len = a.paraLen(ref, 0);
+        if (len) a.deleteText(ref, 0, 0, len);
+      }
       const id = `${key}p0`;
       this.mirror.set(key, { ids: [id], fmt: new Map([[id, []]]) });
       changes.set(key, null);
@@ -316,9 +438,21 @@ export class Reconciler {
   private syncList(key: string, changedIds: Set<string> | null): boolean {
     const arr = this.lists.get(key);
     const m = this.mirror.get(key);
-    if (!arr || !m) return false;
+    if (!m) return false;
     const ref = this.ref(key);
     if (!ref) return false;
+    if (!arr) {
+      // 칸 목록이 지워졌는데 칸은 남아 있다(동시에 합치기·나누기를 할 때). 빈 칸으로 맞춘다.
+      if (isBodyKey(key)) return false;
+      const empty = m.ids.length === 1 && this.adapter.paraLen(ref, 0) === 0 && this.adapter.paraCount(ref) === 1;
+      if (empty) return false;
+      for (let i = this.adapter.paraCount(ref) - 1; i >= 1; i--) this.adapter.removePara(ref, i);
+      const len = this.adapter.paraLen(ref, 0);
+      if (len) this.adapter.deleteText(ref, 0, 0, len);
+      const id = `${key}p0`;
+      this.mirror.set(key, { ids: [id], fmt: new Map([[id, []]]) });
+      return true;
+    }
     const a = this.adapter;
     let touched = false;
 

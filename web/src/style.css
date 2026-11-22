@@ -1178,3 +1178,32 @@ table.users tr.inactive td {
 .menu button.danger {
   color: var(--danger);
 }
+
+.menu hr {
+  margin: 4px 2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.menu button:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: none;
+}
+.overlay .sel.cells {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+dialog.form-dialog {
+  width: min(360px, calc(100vw - 32px));
+}
+dialog.form-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+dialog.form-dialog .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

@@ -280,6 +280,45 @@ export class HwpAdapter {
     this.doc.deleteTableColumn(sec, para, ctrl, col);
   }
 
+  /** 칸 합치기 (행·열 0부터, 끝 포함) */
+  mergeCells(sec: number, para: number, ctrl: number, r1: number, c1: number, r2: number, c2: number): void {
+    this.doc.mergeTableCells(sec, para, ctrl, r1, c1, r2, c2);
+  }
+
+  /** 합친 칸 나누기 (왼쪽 위 행·열) */
+  splitCell(sec: number, para: number, ctrl: number, row: number, col: number): void {
+    this.doc.splitTableCell(sec, para, ctrl, row, col);
+  }
+
+  /** 빈 문단에 표를 넣는다. rHWP 가 표 뒤에 만드는 빈 문단은 지워서 문단 수를 그대로 둔다. */
+  createTable(sec: number, para: number, rows: number, cols: number): void {
+    const before = this.doc.getParagraphCount(sec);
+    this.doc.createTable(sec, para, 0, rows, cols);
+    if (this.doc.getParagraphCount(sec) === before + 1 && this.doc.getParagraphLength(sec, para + 1) === 0) {
+      this.doc.deleteParagraph(sec, para + 1);
+    }
+  }
+
+  deleteTable(sec: number, para: number, ctrl: number): void {
+    this.doc.deleteTableControl(sec, para, ctrl);
+  }
+
+  /** 칸의 너비·높이 (HWPUNIT) */
+  cellSize(sec: number, para: number, ctrl: number, cell: number): { width: number; height: number } {
+    const p = parse<{ width: number; height: number }>(this.doc.getCellProperties(sec, para, ctrl, cell));
+    return { width: p.width, height: p.height };
+  }
+
+  /** 여러 칸의 너비·높이를 한꺼번에 늘이거나 줄인다 (HWPUNIT) */
+  resizeCells(sec: number, para: number, ctrl: number, changes: { cellIdx: number; widthDelta?: number; heightDelta?: number }[]): void {
+    if (changes.length) this.doc.resizeTableCells(sec, para, ctrl, JSON.stringify(changes));
+  }
+
+  /** 표 칸들의 화면 위치 */
+  cellBoxes(sec: number, para: number, ctrl: number): (CellInfo & { cellIdx: number; pageIndex: number; x: number; y: number; w: number; h: number })[] {
+    return parse(this.doc.getTableCellBboxes(sec, para, ctrl));
+  }
+
   /** 컨트롤이 표이면 셀 수를, 아니면 0 을 돌려준다. */
   tableCellCount(sec: number, para: number, ctrl: number): number {
     try {

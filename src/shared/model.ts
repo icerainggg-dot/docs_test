@@ -3,7 +3,9 @@
 //   ydoc.getMap('lists')  : Y.Map<listKey, Y.Array<Para>>   — 문단 리스트 (본문, 표 칸)
 //   ydoc.getMap('tables') : Y.Map<tableKey, TableYMap>       — 표 구조 (행·열 id 순서)
 //   Para                  : Y.Map { id: string, cs?: number, t: Y.Text }
-//   TableYMap             : Y.Map { rows: Y.Array<string>, cols: Y.Array<string> }
+//   TableYMap             : Y.Map { rows: Y.Array<string>, cols: Y.Array<string>,
+//                                    merges: Y.Map<"<행id>|<열id>", {r2, c2}>   합친 칸 (왼쪽 위 → 오른쪽 아래)
+//                                    widths: Y.Map<열id, number>, heights: Y.Map<행id, number> }  고친 크기 (HWPUNIT)
 //
 // listKey
 //   - 본문 구역 : "s<구역번호>"
@@ -30,7 +32,15 @@ export const TABLES = 'tables';
 export type Para = Y.Map<string | number | Y.Text>;
 export type ParaList = Y.Array<Para>;
 export type Lists = Y.Map<ParaList>;
-export type TableYMap = Y.Map<Y.Array<string>>;
+export type TableYMap = Y.Map<unknown>;
+
+/** 합친 칸: 왼쪽 위 (r, c) 에서 오른쪽 아래 (r2, c2) 까지 (행·열 id) */
+export interface MergeSpec {
+  r: string;
+  c: string;
+  r2: string;
+  c2: string;
+}
 export type Tables = Y.Map<TableYMap>;
 
 /** Y.Text delta 의 글자 넣기 연산 */
@@ -112,12 +122,38 @@ export function emptyCellList(key: string): ParaList {
 export const getLists = (ydoc: Y.Doc): Lists => ydoc.getMap<ParaList>(LISTS);
 export const getTables = (ydoc: Y.Doc): Tables => ydoc.getMap<TableYMap>(TABLES);
 
+export const tableArr = (t: TableYMap, name: 'rows' | 'cols'): Y.Array<string> | undefined => t.get(name) as Y.Array<string> | undefined;
+export const tableMap = <V>(t: TableYMap, name: 'merges' | 'widths' | 'heights'): Y.Map<V> | undefined => t.get(name) as Y.Map<V> | undefined;
+
 export function tableRows(t: TableYMap): string[] {
-  return (t.get('rows')?.toArray() ?? []) as string[];
+  return tableArr(t, 'rows')?.toArray() ?? [];
 }
 
 export function tableCols(t: TableYMap): string[] {
-  return (t.get('cols')?.toArray() ?? []) as string[];
+  return tableArr(t, 'cols')?.toArray() ?? [];
+}
+
+export const mergeKey = (r: string, c: string): string => `${r}|${c}`;
+
+/** 표의 합친 칸 목록 (열쇠 순서 — 모든 참여자가 같은 순서로 따진다). merges 가 없으면 null (예전 판). */
+export function tableMerges(t: TableYMap): MergeSpec[] | null {
+  const m = tableMap<{ r2?: unknown; c2?: unknown }>(t, 'merges');
+  if (!m) return null;
+  const out: MergeSpec[] = [];
+  for (const key of [...m.keys()].sort()) {
+    const v = m.get(key);
+    const [r, c] = key.split('|');
+    if (!r || !c || typeof v?.r2 !== 'string' || typeof v?.c2 !== 'string') continue;
+    out.push({ r, c, r2: v.r2, c2: v.c2 });
+  }
+  return out;
+}
+
+/** 고친 열 너비·행 높이 (HWPUNIT) */
+export function tableSizes(t: TableYMap, name: 'widths' | 'heights'): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [k, v] of tableMap<unknown>(t, name) ?? []) if (typeof v === 'number' && Number.isFinite(v) && v > 0) out.set(k, v);
+  return out;
 }
 
 /** Y.Array(문단 리스트)가 속한 listKey */
@@ -140,6 +176,7 @@ export interface ScannedTable {
   key: string;
   rows: string[];
   cols: string[];
+  merges: MergeSpec[];
 }
 
 export interface Scan {
@@ -184,10 +221,14 @@ export function scanDocument(adapter: HwpAdapter): Scan {
         if (!dims) continue;
         const rows = Array.from({ length: dims.rowCount }, (_, r) => `r${r}`);
         const cols = Array.from({ length: dims.colCount }, (_, k) => `k${k}`);
-        tables.push({ key: tableKey(para.id, c), rows, cols });
+        const merges: MergeSpec[] = [];
+        tables.push({ key: tableKey(para.id, c), rows, cols, merges });
         for (let cell = 0; cell < dims.cellCount; cell++) {
           try {
             const info = adapter.cellInfo(sec, i, c, cell);
+            if (info.rowSpan > 1 || info.colSpan > 1) {
+              merges.push({ r: rows[info.row]!, c: cols[info.col]!, r2: rows[info.row + info.rowSpan - 1]!, c2: cols[info.col + info.colSpan - 1]! });
+            }
             const ckey = cellKey(para.id, c, rows[info.row]!, cols[info.col]!);
             lists.push({ key: ckey, paras: scanParas(adapter, ckey, cellRef(sec, i, c, cell)) });
           } catch {
@@ -212,7 +253,13 @@ export function runsToDelta(text: string, runs: ShapeRun[]): DeltaInsert[] {
   return delta;
 }
 
-function tableYMap(rows: string[], cols: string[]): TableYMap {
+export function mergesYMap(merges: MergeSpec[]): Y.Map<{ r2: string; c2: string }> {
+  const m = new Y.Map<{ r2: string; c2: string }>();
+  for (const x of merges) m.set(mergeKey(x.r, x.c), { r2: x.r2, c2: x.c2 });
+  return m;
+}
+
+export function tableYMap(rows: string[], cols: string[], merges: MergeSpec[] = []): TableYMap {
   const t: TableYMap = new Y.Map();
   const r = new Y.Array<string>();
   r.push(rows);
@@ -220,6 +267,9 @@ function tableYMap(rows: string[], cols: string[]): TableYMap {
   c.push(cols);
   t.set('rows', r);
   t.set('cols', c);
+  t.set('merges', mergesYMap(merges));
+  t.set('widths', new Y.Map<number>());
+  t.set('heights', new Y.Map<number>());
   return t;
 }
 
@@ -234,7 +284,7 @@ export function seedYDoc(ydoc: Y.Doc, hwpDoc: HwpDocument): Scan {
       arr.push(l.paras.map((p) => makePara(p.id, p.cs, runsToDelta(p.text, p.runs))));
     }
     const tables = getTables(ydoc);
-    for (const t of scan.tables) tables.set(t.key, tableYMap(t.rows, t.cols));
+    for (const t of scan.tables) tables.set(t.key, tableYMap(t.rows, t.cols, t.merges));
   }, 'seed');
   return scan;
 }
@@ -243,16 +293,30 @@ export function seedYDoc(ydoc: Y.Doc, hwpDoc: HwpDocument): Scan {
  * 예전 판(칸 번호 열쇠)으로 만든 Y 문서를 새 방식(행·열 id 열쇠)으로 바꾼다. 서버가 문서를 열 때 부른다.
  * 바꿨으면 true.
  */
+export function needsUpgrade(ydoc: Y.Doc): boolean {
+  if ([...getLists(ydoc).keys()].some((k) => parseKey(k).type === 'legacy')) return true;
+  return [...getTables(ydoc).values()].some((t) => !t.get('merges') || !t.get('widths') || !t.get('heights'));
+}
+
 export function upgradeTables(ydoc: Y.Doc, hwpDoc: HwpDocument): boolean {
+  if (!needsUpgrade(ydoc)) return false;
   const lists = getLists(ydoc);
   const legacy = [...lists.keys()].filter((k) => parseKey(k).type === 'legacy');
   const tables = getTables(ydoc);
-  if (!legacy.length && tables.size) return false;
   const scan = scanDocument(new HwpAdapter(hwpDoc));
-  if (!legacy.length && !scan.tables.length) return false;
   const adapter = new HwpAdapter(hwpDoc);
   ydoc.transact(() => {
-    for (const t of scan.tables) if (!tables.has(t.key)) tables.set(t.key, tableYMap(t.rows, t.cols));
+    for (const t of scan.tables) if (!tables.has(t.key)) tables.set(t.key, tableYMap(t.rows, t.cols, t.merges));
+    // 칸 합치기·크기 기록이 없던 판의 표: 원본의 합친 칸을 기록한다 (행·열 id 가 원본 그대로일 때만).
+    for (const [key, t] of tables) {
+      if (!t.get('merges')) {
+        const orig = scan.tables.find((x) => x.key === key);
+        const ids = new Set([...tableRows(t), ...tableCols(t)]);
+        t.set('merges', mergesYMap((orig?.merges ?? []).filter((m) => ids.has(m.r) && ids.has(m.c) && ids.has(m.r2) && ids.has(m.c2))));
+      }
+      if (!t.get('widths')) t.set('widths', new Y.Map<number>());
+      if (!t.get('heights')) t.set('heights', new Y.Map<number>());
+    }
     // 원본 문단 id 로 원본 문단 번호를 찾는다 (예전 판은 표를 품은 문단을 원본 id 로만 가리켰다).
     const body = new Map<string, { sec: number; idx: number }>();
     for (const l of scan.lists) {

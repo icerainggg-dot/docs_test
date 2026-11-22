@@ -5,9 +5,10 @@ import type { DocInfo } from './api.ts';
 import { session, colorFor } from './session.ts';
 import { initRhwp, HwpDocument } from './rhwp.ts';
 import { Editor } from './editor/editor.ts';
+import { isBodyKey as isBody } from '../../src/shared/model.ts';
 import { View } from './editor/view.ts';
 import { bindInput } from './editor/input.ts';
-import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge } from './shell.ts';
+import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog } from './shell.ts';
 
 declare global {
   interface Window {
@@ -93,15 +94,49 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     if (!ed.setColor(colorInput.value)) flash('색을 바꿀 글자를 먼저 선택하세요.');
     view.focus();
   });
-  // 표 메뉴: 커서가 표 칸 안에 있을 때만 켜진다.
-  const tableItems: [string, () => string | null][] = [
-    ['위에 행 넣기', () => ed.insertTableRow(false)],
-    ['아래에 행 넣기', () => ed.insertTableRow(true)],
-    ['왼쪽에 열 넣기', () => ed.insertTableCol(false)],
-    ['오른쪽에 열 넣기', () => ed.insertTableCol(true)],
-    ['행 지우기', () => ed.deleteTableRow()],
-    ['열 지우기', () => ed.deleteTableCol()],
+  // 표 메뉴. 항목마다 지금 위치에서 쓸 수 있는지 따로 판단한다.
+  type Where = 'body' | 'cell' | 'merged' | 'range';
+  const insertTable = async (): Promise<string | null> => {
+    const v = await formDialog('표 넣기', [
+      { name: 'rows', label: '행 수', value: '3', type: 'number', min: 1, max: 100 },
+      { name: 'cols', label: '열 수', value: '3', type: 'number', min: 1, max: 30 },
+    ], '넣기');
+    return v ? ed.insertTableHere(Number(v.rows), Number(v.cols)) : null;
+  };
+  const resizeCell = async (): Promise<string | null> => {
+    const cur = ed.cellSizeMm();
+    if (!cur) return '표 칸 안에 커서를 두세요.';
+    const fields = [];
+    if (cur.width !== null) fields.push({ name: 'w', label: '열 너비 (mm)', value: String(cur.width), type: 'number' as const, min: 0.5, max: 1000, step: 0.1 });
+    if (cur.height !== null) fields.push({ name: 'h', label: '행 높이 (mm)', value: String(cur.height), type: 'number' as const, min: 0.5, max: 1000, step: 0.1, hint: '글자가 더 많으면 행은 저절로 높아집니다.' });
+    if (!fields.length) return '합친 칸에서는 크기를 바꿀 수 없습니다. 합치지 않은 칸에서 하세요.';
+    const v = await formDialog('칸 크기', fields, '바꾸기');
+    if (!v) return null;
+    const num = (x: string | undefined, before: number | null): number | null => (x === undefined || Number(x) === before ? null : Number(x));
+    return ed.setCellSizeMm(num(v.w, cur.width), num(v.h, cur.height));
+  };
+  const tableItems: ([string, Where[], () => string | null | Promise<string | null>] | null)[] = [
+    ['표 넣기…', ['body'], insertTable],
+    null,
+    ['위에 행 넣기', ['cell', 'merged'], () => ed.insertTableRow(false)],
+    ['아래에 행 넣기', ['cell', 'merged'], () => ed.insertTableRow(true)],
+    ['왼쪽에 열 넣기', ['cell', 'merged'], () => ed.insertTableCol(false)],
+    ['오른쪽에 열 넣기', ['cell', 'merged'], () => ed.insertTableCol(true)],
+    null,
+    ['칸 합치기', ['range'], () => ed.mergeSelectedCells()],
+    ['칸 나누기', ['merged'], () => ed.splitCurrentCell()],
+    ['칸 크기…', ['cell', 'merged'], resizeCell],
+    null,
+    ['행 지우기', ['cell', 'merged'], () => ed.deleteTableRow()],
+    ['열 지우기', ['cell', 'merged'], () => ed.deleteTableCol()],
+    ['표 지우기', ['cell', 'merged', 'range'], () => (confirm('이 표를 지울까요? 실행 취소로 되돌릴 수 있지만 표의 테두리·색 같은 모양은 돌아오지 않습니다.') ? ed.deleteCurrentTable() : null)],
   ];
+  const where = (): Where[] => {
+    if (ed.cellSel) return ['range', 'cell'];
+    const t = ed.tableContext();
+    if (!t) return isBody(ed.selection().head.key) ? ['body'] : [];
+    return t.rowSpan > 1 || t.colSpan > 1 ? ['merged'] : ['cell'];
+  };
   const tableMenu = h('div', { class: 'menu', role: 'menu', hidden: true });
   const tableBtn = h(
     'button',
@@ -112,28 +147,36 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     tableMenu.hidden = true;
     tableBtn.setAttribute('aria-expanded', 'false');
   };
-  for (const [label, run] of tableItems) {
-    tableMenu.append(
-      h(
-        'button',
-        {
-          class: label.endsWith('지우기') ? 'danger' : '',
-          role: 'menuitem',
-          type: 'button',
-          onmousedown: keepFocus,
-          onclick: () => {
-            closeMenu();
-            const err = run();
-            if (err) flash(err);
-            view.focus();
-          },
+  const menuButtons: { el: HTMLButtonElement; when: Where[] }[] = [];
+  for (const item of tableItems) {
+    if (!item) {
+      tableMenu.append(h('hr', {}));
+      continue;
+    }
+    const [label, when, run] = item;
+    const el = h(
+      'button',
+      {
+        class: label.endsWith('지우기') ? 'danger' : '',
+        role: 'menuitem',
+        type: 'button',
+        onmousedown: keepFocus,
+        onclick: async () => {
+          closeMenu();
+          const err = await run();
+          if (err) flash(err);
+          view.focus();
         },
-        label,
-      ),
+      },
+      label,
     );
+    menuButtons.push({ el, when });
+    tableMenu.append(el);
   }
   tableBtn.addEventListener('click', () => {
     if (!tableMenu.hidden) return closeMenu();
+    const here = where();
+    for (const b of menuButtons) b.el.disabled = !b.when.some((w) => here.includes(w));
     const r = tableBtn.getBoundingClientRect();
     tableMenu.style.left = `${Math.min(r.left, window.innerWidth - 180)}px`;
     tableMenu.style.top = `${r.bottom + 4}px`;
@@ -206,7 +249,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
       btn.setAttribute('aria-pressed', String(Boolean(state[btn.dataset.attr as FormatAttr])));
     }
     peerAvatars(peersEl, ed.peers());
-    tableBtn.disabled = !ed.tableContext();
+    tableBtn.disabled = !where().length;
   };
   cleanups.push(ed.on(refreshUi));
   refreshUi();

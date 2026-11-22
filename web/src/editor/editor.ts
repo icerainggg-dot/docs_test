@@ -86,6 +86,8 @@ export class Editor {
   readonly undoManager: Y.UndoManager;
   /** rHWP 문서가 바뀔 때마다 올라간다 (쪽 다시 그리기 판단용) */
   rev = 0;
+  /** 고른 표 칸 범위 (행·열 번호, 끝 포함). 칸 합치기에 쓴다. */
+  cellSel: { tkey: string; r1: number; c1: number; r2: number; c2: number } | null = null;
   /** 보기 권한: 커서와 선택은 되지만 고칠 수 없다 (서버도 편집을 받지 않는다) */
   readOnly = false;
 
@@ -250,6 +252,7 @@ export class Editor {
 
   setSelection(anchor: EdPos, head: EdPos, { keepX = false }: { keepX?: boolean } = {}): void {
     if (anchor.key !== head.key) anchor = head;
+    this.cellSel = null;
     this.sel = { anchor: this.toRel(anchor), head: this.toRel(head) };
     this.lastHead = head;
     if (!keepX) this.preferredX = -1;
@@ -264,7 +267,11 @@ export class Editor {
   moveHead(pos: EdPos, extend: boolean, opts?: { keepX?: boolean }): void {
     if (extend) {
       const { anchor } = this.selection();
-      if (anchor.key !== pos.key) return; // 선택은 한 리스트(본문 또는 한 셀) 안에서만
+      if (anchor.key !== pos.key) {
+        // 같은 표의 다른 칸까지 끌면 칸 범위를 고른다 (칸 합치기용). 그 밖에는 한 리스트 안에서만 고른다.
+        this.selectCells(anchor.key, pos.key);
+        return;
+      }
       this.setSelection(anchor, pos, opts);
     } else {
       this.setCaret(pos, opts);
@@ -602,6 +609,157 @@ export class Editor {
     if (!t || !ref) return null;
     const info = this.adapter.cellInfo(ref.sec, ref.parent, ref.ctrl, ref.cell);
     return { tkey, rowId: k.rowId, colId: k.colId, ...info, rows: tableRows(t), cols: tableCols(t) };
+  }
+
+  /** 두 칸 열쇠가 같은 표에 있으면 그 사이 칸들을 고른다. */
+  private selectCells(fromKey: string, toKey: string): void {
+    const a = parseKey(fromKey);
+    const b = parseKey(toKey);
+    if (a.type !== 'cell' || b.type !== 'cell' || a.ownerId !== b.ownerId || a.ctrl !== b.ctrl) return;
+    const tkey = tableKey(a.ownerId, a.ctrl);
+    const t = this.tables.get(tkey);
+    if (!t) return;
+    const rows = tableRows(t);
+    const cols = tableCols(t);
+    // 합친 칸은 오른쪽 아래 끝까지 포함한다.
+    const span = (key: string, r: number, c: number): { r2: number; c2: number } => {
+      const ref = this.rec.ref(key);
+      if (!ref) return { r2: r, c2: c };
+      const info = this.adapter.cellInfo(ref.sec, ref.parent, ref.ctrl, ref.cell);
+      return { r2: r + info.rowSpan - 1, c2: c + info.colSpan - 1 };
+    };
+    const ar = rows.indexOf(a.rowId);
+    const ac = cols.indexOf(a.colId);
+    const br = rows.indexOf(b.rowId);
+    const bc = cols.indexOf(b.colId);
+    if (ar < 0 || ac < 0 || br < 0 || bc < 0) return;
+    const ae = span(fromKey, ar, ac);
+    const be = span(toKey, br, bc);
+    this.cellSel = { tkey, r1: Math.min(ar, br), c1: Math.min(ac, bc), r2: Math.max(ae.r2, be.r2), c2: Math.max(ae.c2, be.c2) };
+    this.emit('selection');
+  }
+
+  /** 고른 칸 범위의 화면 사각형들 */
+  cellSelRects(): { pageIndex: number; x: number; y: number; w: number; h: number }[] {
+    const cs = this.cellSel;
+    if (!cs) return [];
+    const { ownerId, ctrl } = (() => {
+      const [, o = '', c] = cs.tkey.split('|');
+      return { ownerId: o, ctrl: Number(c) };
+    })();
+    const at = this.rec.ids(bodyKey(0)).indexOf(ownerId);
+    let sec = 0;
+    let idx = at;
+    for (let s = 0; idx < 0 && s < this.adapter.sectionCount(); s++) {
+      idx = this.rec.ids(bodyKey(s)).indexOf(ownerId);
+      sec = s;
+    }
+    if (idx < 0) return [];
+    try {
+      return this.adapter
+        .cellBoxes(sec, idx, ctrl)
+        .filter((b) => b.row <= cs.r2 && b.row + b.rowSpan - 1 >= cs.r1 && b.col <= cs.c2 && b.col + b.colSpan - 1 >= cs.c1);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 고른 칸들을 합친다. */
+  mergeSelectedCells(): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const cs = this.cellSel;
+    if (!cs) return '합칠 칸들을 마우스로 끌어서(또는 Shift+누르기로) 고르세요.';
+    let done: ReturnType<typeof tops.mergeCells> = null;
+    this.ydoc.transact(() => {
+      done = tops.mergeCells(this.ydoc, cs.tkey, cs.r1, cs.c1, cs.r2, cs.c2);
+    }, LOCAL);
+    this.undoManager.stopCapturing();
+    this.cellSel = null;
+    if (!done) return '칸을 두 개 이상 고르세요.';
+    const t = this.tables.get(cs.tkey)!;
+    const [, ownerId = '', ctrl] = cs.tkey.split('|');
+    const key = cellKey(ownerId, Number(ctrl), tableRows(t)[(done as { r1: number }).r1]!, tableCols(t)[(done as { c1: number }).c1]!);
+    if (this.lists.has(key)) this.setCaret({ key, idx: 0, off: 0 });
+    else this.emit('selection');
+    return null;
+  }
+
+  /** 커서가 있는 합친 칸을 나눈다. */
+  splitCurrentCell(): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    if (t.rowSpan === 1 && t.colSpan === 1) return '합쳐진 칸이 아닙니다. 칸 나누기는 합친 칸을 다시 나눕니다.';
+    this.ydoc.transact(() => tops.splitCell(this.ydoc, t.tkey, t.rowId, t.colId), LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  /** 커서가 있는 본문 문단 뒤에 표를 넣는다. */
+  insertTableHere(rows: number, cols: number): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const { head } = this.selection();
+    if (!isBodyKey(head.key)) return '표는 본문에 넣을 수 있습니다 (표 칸 밖에 커서를 두세요).';
+    if (!(rows >= 1 && rows <= 100 && cols >= 1 && cols <= 30)) return '행은 1~100, 열은 1~30 사이로 정하세요.';
+    let tkey = '';
+    this.ydoc.transact(() => {
+      tkey = tops.insertTable(this.ydoc, this.list(head.key), head.idx, rows, cols);
+    }, LOCAL);
+    this.undoManager.stopCapturing();
+    const t = this.tables.get(tkey);
+    const [, ownerId = ''] = tkey.split('|');
+    if (t) {
+      const key = cellKey(ownerId, 0, tableRows(t)[0]!, tableCols(t)[0]!);
+      if (this.rec.ref(key)) this.setCaret({ key, idx: 0, off: 0 });
+    }
+    return null;
+  }
+
+  /** 커서가 있는 표를 지운다. */
+  deleteCurrentTable(): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    const [, ownerId = '', ctrlStr] = t.tkey.split('|');
+    const ctrl = Number(ctrlStr);
+    // 같은 문단에 뒤따르는 표가 있으면 그 표의 번호가 바뀌므로 막는다.
+    if ([...this.tables.keys()].some((k) => k.startsWith(`t|${ownerId}|`) && Number(k.split('|')[2]) > ctrl)) {
+      return '같은 문단에 다른 표가 있어 이 표는 지울 수 없습니다.';
+    }
+    const ref = this.rec.ref(this.selection().head.key);
+    const sec = ref?.sec ?? 0;
+    const idx = Math.max(0, this.rec.indexOf(bodyKey(sec), ownerId));
+    this.setCaret({ key: bodyKey(sec), idx, off: 0 });
+    this.ydoc.transact(() => tops.deleteTable(this.ydoc, t.tkey), LOCAL);
+    this.undoManager.stopCapturing();
+    return null;
+  }
+
+  /** 커서가 있는 칸의 열 너비·행 높이 (mm) */
+  cellSizeMm(): { width: number | null; height: number | null } | null {
+    const t = this.tableContext();
+    const ref = t && this.rec.ref(this.selection().head.key);
+    if (!t || !ref) return null;
+    const size = this.adapter.cellSize(ref.sec, ref.parent, ref.ctrl, ref.cell);
+    const mm = (v: number): number => Math.round((v / 283.465) * 10) / 10;
+    return { width: t.colSpan === 1 ? mm(size.width) : null, height: t.rowSpan === 1 ? mm(size.height) : null };
+  }
+
+  /** 커서가 있는 칸의 열 너비·행 높이를 정한다 (mm, null 이면 그대로). */
+  setCellSizeMm(width: number | null, height: number | null): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    const ok = (v: number | null): boolean => v === null || (v >= 0.5 && v <= 1000);
+    if (!ok(width) || !ok(height)) return '크기는 0.5~1000mm 사이로 정하세요.';
+    this.ydoc.transact(() => {
+      if (width !== null) tops.setColWidth(this.ydoc, t.tkey, t.cols[t.col + t.colSpan - 1]!, width * 283.465);
+      if (height !== null) tops.setRowHeight(this.ydoc, t.tkey, t.rows[t.row + t.rowSpan - 1]!, height * 283.465);
+    }, LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
   }
 
   /** 표의 칸들이 시작하는 (행, 열)과 병합 크기 */

@@ -205,6 +205,7 @@ export class View {
 
     // 나
     const sel = ed.selection();
+    for (const b of ed.cellSelRects()) this.box(b.pageIndex, 'sel cells', b.x, b.y, b.w, b.h);
     if (!sel.collapsed) this.drawRange(sel.start, sel.end, 'sel');
     const comp = ed.compositionRange();
     if (comp) this.drawRange({ ...comp, off: comp.from }, { ...comp, off: comp.to }, 'composing');
