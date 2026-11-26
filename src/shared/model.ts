@@ -19,6 +19,10 @@
 //   - cs            : 원본 문서의 글자모양(CharShape) 번호
 //   - b, i, u, s, col : 동시편집 중에 덧입힌 서식(굵게/기울임/밑줄/취소선/글자색 #rrggbb)
 //   - ff, fs        : 덧입힌 글꼴 이름, 글자 크기(HWPUNIT, 1pt = 100)
+//   - sp            : 덧입힌 자간(%)
+//
+// 문단(Y.Map) 속성
+//   - ind           : 덧입힌 첫 줄 들여쓰기(+)/내어쓰기(−) — rHWP indent 단위(화면 px × 150). 없으면 원본 그대로
 //
 // 문단 id 는 원본 문단이면 "<listKey>p<번호>", 새 칸의 첫 문단은 "<listKey>p0", 그 밖의 새 문단은 임의 문자열이다.
 
@@ -85,6 +89,7 @@ export const isBodyKey = (key: string): boolean => key[0] === 's';
 export const paraId = (p: Para): string => p.get('id') as string;
 export const paraText = (p: Para): Y.Text => p.get('t') as Y.Text;
 export const paraCs = (p: Para): number | undefined => p.get('cs') as number | undefined;
+export const paraInd = (p: Para): number | undefined => p.get('ind') as number | undefined;
 
 /** Y.Text 의 delta 를 글자 넣기 연산 배열로 (글자가 아닌 것은 뺀다) */
 export function textDelta(t: Y.Text): DeltaInsert[] {

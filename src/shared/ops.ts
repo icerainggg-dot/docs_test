@@ -67,7 +67,11 @@ export function splitPara(list: ParaList, idx: number, off: number): Pos {
   const tail = sliceDelta(textDelta(t), off);
   const cs = attrsAt(p, off).cs ?? paraCs(p);
   if (t.length > off) t.delete(off, t.length - off);
-  list.insert(idx + 1, [makePara(newParaId(), cs, tail)]);
+  const np = makePara(newParaId(), cs, tail);
+  // 문단을 가르면 문단 모양(내어쓰기)은 새 문단도 그대로 (한/글과 같게)
+  const ind = p.get('ind');
+  if (typeof ind === 'number') np.set('ind', ind);
+  list.insert(idx + 1, [np]);
   return { idx: idx + 1, off: 0 };
 }
 
@@ -176,4 +180,14 @@ export function insertLines(list: ParaList, idx: number, off: number, text: stri
     if (clean) pos = insertText(list, pos.idx, pos.off, clean, attrs);
   });
   return pos;
+}
+
+/** 문단 첫 줄 들여쓰기(+)/내어쓰기(−)를 정한다 (rHWP indent 단위). */
+export function setIndent(list: ParaList, idx: number, indent: number): void {
+  para(list, idx).set('ind', indent);
+}
+
+/** 문단 idx 의 글자 서식 구간들 */
+export function textDeltaOf(list: ParaList, idx: number): DeltaInsert[] {
+  return textDelta(textOf(list, idx));
 }

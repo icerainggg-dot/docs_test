@@ -13,9 +13,9 @@
 
 import type * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
-import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS } from './hwp-adapter.ts';
+import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS, validIndent } from './hwp-adapter.ts';
 import type { ListRef, TextAttrs } from './hwp-adapter.ts';
-import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, paraId, paraText, paraCs, textDelta } from './model.ts';
+import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, paraId, paraText, paraCs, paraInd, textDelta } from './model.ts';
 import type { DeltaInsert, Lists, Para, Tables } from './model.ts';
 
 /** listKey → 바뀐 문단 id 들 (null 이면 리스트 전체) */
@@ -51,6 +51,10 @@ interface TableMirror {
 interface Mirror {
   ids: string[];
   fmt: Map<string, FmtRun[]>;
+  /** 문단에 마지막으로 입힌 내어쓰기 (Y 의 ind) */
+  ind?: Map<string, number>;
+  /** 처음 내어쓰기를 입히기 전 원본 값 (실행 취소로 ind 가 없어지면 되돌린다) */
+  ind0?: Map<string, number>;
 }
 
 export type Diff =
@@ -472,6 +476,8 @@ export class Reconciler {
       }
       a.removePara(ref, i);
       m.fmt.delete(id);
+      m.ind?.delete(id);
+      m.ind0?.delete(id);
       m.ids.splice(i, 1);
       touched = true;
     }
@@ -504,9 +510,43 @@ export class Reconciler {
       const id = target[idx]!;
       if (m.ids[idx] !== id) break; // 구조가 어긋났으면 더 진행하지 않는다.
       if (changedIds && !changedIds.has(id) && !fresh.has(id)) continue;
+      if (fresh.has(id) && idx > 0) this.resetFreshIndent(ref, idx, m.ids[idx - 1]!, paras[idx]!, m);
       if (this.syncPara(ref, idx, id, paras[idx]!, m)) touched = true;
+      if (this.syncIndent(ref, idx, id, paras[idx]!, m)) touched = true;
     }
     return touched;
+  }
+
+  /**
+   * 새 문단은 rHWP 가 앞 문단의 모양을 물려 만들 수 있다. 앞 문단에 덧입힌 내어쓰기가 있으면
+   * 새 문단(내어쓰기를 따로 정하지 않은 것)은 원본 값으로 돌려, 언제 만들었든 같은 결과가 되게 한다.
+   */
+  private resetFreshIndent(ref: ListRef, idx: number, prevId: string, para: Para, m: Mirror): void {
+    if (validIndent(paraInd(para))) return;
+    const base = m.ind0?.get(prevId);
+    if (base === undefined) return;
+    if (this.adapter.paraIndent(ref, idx) !== base) this.adapter.setParaIndent(ref, idx, base);
+  }
+
+  /** 문단 내어쓰기(ind)를 맞춘다. */
+  private syncIndent(ref: ListRef, idx: number, id: string, para: Para, m: Mirror): boolean {
+    const raw = paraInd(para);
+    const want = validIndent(raw) ? raw : undefined;
+    const have = m.ind?.get(id);
+    if (want === have) return false;
+    const a = this.adapter;
+    m.ind ??= new Map();
+    m.ind0 ??= new Map();
+    if (want !== undefined) {
+      if (!m.ind0.has(id)) m.ind0.set(id, a.paraIndent(ref, idx));
+      a.setParaIndent(ref, idx, want);
+      m.ind.set(id, want);
+    } else {
+      const base = m.ind0.get(id);
+      if (base !== undefined) a.setParaIndent(ref, idx, base);
+      m.ind.delete(id);
+    }
+    return true;
   }
 
   private syncPara(ref: ListRef, idx: number, id: string, para: Para, m: Mirror): boolean {

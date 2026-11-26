@@ -28,7 +28,8 @@ interface E2EEditor {
     cursorRect(ref: unknown, idx: number, off: number): { pageIndex: number; x: number; y: number; height: number };
     tableDims(sec: number, para: number, ctrl: number): { rowCount: number; colCount: number; cellCount: number } | null;
     cellSize(sec: number, para: number, ctrl: number, cell: number): { width: number; height: number };
-    charProps(ref: unknown, idx: number, off: number): { fontFamily: string; fontSize: number; textColor: string };
+    charProps(ref: unknown, idx: number, off: number): { fontFamily: string; fontSize: number; textColor: string; spacings: number[] };
+    paraIndent(ref: unknown, idx: number): number;
   };
 }
 interface E2ESheet {
@@ -311,6 +312,50 @@ try {
   await garam.keyboard.press('Control+]');
   await waitFor(async () => (await lookAt(narae, 1, endOff)).endsWith('/28/#0070c0'), 'Ctrl+] 로 크게');
   if (shots) await garam.screenshot({ path: path.join(shots, 'font-toolbar.png') });
+
+  // 한/글 자간 Alt+Shift+N / W, 내어쓰기 Shift+Tab / Alt+Shift+Tab
+  const spAt = (page: Page, idx: number, off: number): Promise<number> =>
+    page.evaluate(([idx, off]: [number, number]) => {
+      const ed = window.__editor!;
+      const hp = ed.hwpPos({ key: 's0', idx, off })!;
+      return ed.adapter.charProps(hp.ref, hp.idx, hp.off).spacings[0]!;
+    }, [idx, off] as [number, number]);
+  const indAt = (page: Page, idx: number): Promise<number> =>
+    page.evaluate((idx: number) => {
+      const ed = window.__editor!;
+      const hp = ed.hwpPos({ key: 's0', idx, off: 0 })!;
+      return ed.adapter.paraIndent(hp.ref, hp.idx);
+    }, idx);
+  const sp0 = await spAt(narae, 0, 1);
+  await clickText(garam, 0, 0);
+  await clickText(garam, 0, 4, 's0', true);
+  await garam.keyboard.press('Alt+Shift+KeyN');
+  await garam.keyboard.press('Alt+Shift+KeyN');
+  await waitFor(async () => (await spAt(narae, 0, 1)) === sp0 - 2, 'Alt+Shift+N 두 번 → 자간 -2%');
+  await garam.keyboard.press('Alt+Shift+KeyW');
+  await waitFor(async () => (await spAt(narae, 0, 1)) === sp0 - 1, 'Alt+Shift+W → 자간 +1%');
+  assert.equal(await spAt(narae, 0, 6), sp0, '고르지 않은 글자의 자간은 그대로');
+  assert.equal(await garam.locator('.flash').textContent(), `자간 ${sp0 - 1}%`, '바뀐 자간을 잠깐 보여 준다');
+
+  await clickText(garam, 1, 4); // "나래: " 뒤
+  await garam.keyboard.press('Shift+Tab');
+  const want = await garam.evaluate(() => {
+    const ed = window.__editor!;
+    const a = ed.hwpPos({ key: 's0', idx: 1, off: 4 })!;
+    const caret = ed.adapter.cursorRect(a.ref, a.idx, 4);
+    const first = ed.adapter.cursorRect(a.ref, a.idx, 0);
+    return -2 * Math.round(((caret.x - first.x) * 150) / 2);
+  });
+  assert.ok(want < 0, '커서가 줄 처음보다 오른쪽');
+  const yInd = (page: Page, idx: number): Promise<unknown> => page.evaluate((idx: number) => window.__editor!.list('s0').map((p) => p.get('ind'))[idx], idx);
+  await waitFor(async () => (await yInd(narae, 1)) === want && Math.abs((await indAt(narae, 1)) - want) <= 16, 'Shift+Tab 내어쓰기가 상대에게');
+  assert.equal(((await bodyTexts(narae))[1] ?? '').includes('\t'), false, 'Shift+Tab 은 탭 글자를 넣지 않는다');
+  await garam.keyboard.press('Alt+Shift+Tab');
+  await waitFor(async () => (await indAt(narae, 1)) === 0, 'Alt+Shift+Tab 으로 내어쓰기 없앰');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => Math.abs((await indAt(narae, 1)) - want) <= 16, '실행 취소하면 다시 내어쓰기');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => (await indAt(narae, 1)) === 0, '한 번 더 실행 취소하면 원래대로');
 
   // 표 편집: 가람이 행을 넣고, 나래가 새 칸에 입력하고, 가람이 열을 지운다.
   assert.equal(await tableShape(garam), '2x2');

@@ -31,9 +31,23 @@ export interface TextAttrs {
   ff?: string | null;
   /** 글자 크기 — HWPUNIT(1pt = 100). 예: 1000 = 10pt */
   fs?: number | null;
+  /** 자간 % (-50 ~ 50, 모든 언어에 같게) */
+  sp?: number | null;
 }
 
-export type OverlayKey = 'b' | 'i' | 'u' | 's' | 'col' | 'ff' | 'fs';
+export type OverlayKey = 'b' | 'i' | 'u' | 's' | 'col' | 'ff' | 'fs' | 'sp';
+
+/** 자간 한도 (%) — 한/글과 같게 */
+export const SPACING_MIN = -50;
+export const SPACING_MAX = 50;
+
+/** 문단 첫 줄 들여쓰기(+)/내어쓰기(−). rHWP applyParaFormat 의 indent 단위(화면 px × 150) */
+export const INDENT_PER_PX = 150;
+export const INDENT_LIMIT = 1_000_000;
+// rHWP 는 indent 가 홀수면 둘째 줄 위치를 잘못 잡는다(약 5배). 그래서 늘 짝수로 만들고 짝수만 받는다.
+export const validIndent = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v % 2 === 0 && Math.abs(v) <= INDENT_LIMIT;
+/** 화면 px → indent 값 (짝수) */
+export const indentFromPx = (px: number): number => 2 * Math.round((px * INDENT_PER_PX) / 2);
 
 /** 글자 크기 한도 (pt). 한/글과 같게 1~4096pt */
 export const FONT_SIZE_MIN = 1;
@@ -50,6 +64,8 @@ export function validOverlay(key: OverlayKey, v: unknown): boolean {
       return typeof v === 'string' && v.trim().length > 0 && v.length <= FONT_NAME_MAX && !/[\u0000-\u001f\u007f]/.test(v);
     case 'fs':
       return typeof v === 'number' && Number.isInteger(v) && v >= FONT_SIZE_MIN * 100 && v <= FONT_SIZE_MAX * 100;
+    case 'sp':
+      return typeof v === 'number' && Number.isInteger(v) && v >= SPACING_MIN && v <= SPACING_MAX;
     default:
       return typeof v === 'boolean';
   }
@@ -126,6 +142,8 @@ export interface CharProps {
   fontFamily: string;
   /** HWPUNIT (1pt = 100) */
   fontSize: number;
+  /** 언어별 자간 % (0: 한글) */
+  spacings: number[];
 }
 
 /** rHWP 에 넘기는 글자 서식 */
@@ -138,6 +156,8 @@ interface FormatProps {
   fontSize?: number;
   /** 글꼴 이름. HwpAdapter.applyFormat 이 문서의 글꼴 번호(fontId)로 바꿔 넘긴다. */
   fontName?: string;
+  /** 자간. HwpAdapter.applyFormat 이 언어 7개 모두에 같은 값으로 넘긴다. */
+  spacing?: number;
 }
 
 const NONE = 0xffffffff;
@@ -156,6 +176,7 @@ const OVERLAY_PROPS: Record<OverlayKey, keyof FormatProps> = {
   col: 'textColor',
   ff: 'fontName',
   fs: 'fontSize',
+  sp: 'spacing',
 };
 export const OVERLAY_KEYS = Object.keys(OVERLAY_PROPS) as OverlayKey[];
 
@@ -269,12 +290,30 @@ export class HwpAdapter {
   }
 
   applyFormat(ref: ListRef, i: number, start: number, end: number, props: FormatProps): void {
-    const { fontName, ...rest } = props;
+    const { fontName, spacing, ...rest } = props;
     // 글꼴은 이름으로 들고 다니고, 문서마다 다른 글꼴 번호는 여기서 찾는다(없으면 문서의 글꼴 목록에 더함).
     const fontId = fontName ? this.doc.findOrCreateFontId(fontName) : -1;
-    const json = JSON.stringify(fontId >= 0 ? { ...rest, fontId } : rest);
+    const out: Record<string, unknown> = { ...rest };
+    if (fontId >= 0) out.fontId = fontId;
+    if (spacing !== undefined) out.spacings = Array(7).fill(spacing);
+    const json = JSON.stringify(out);
     if (isBody(ref)) this.doc.applyCharFormat(ref.sec, i, start, end, json);
     else this.doc.applyCharFormatInCellByPath(ref.sec, ref.parent, this.path(ref, i), start, end, json);
+  }
+
+  /** 문단 첫 줄 들여쓰기(+)/내어쓰기(−), indent 단위(화면 px × 150) */
+  paraIndent(ref: ListRef, i: number): number {
+    const p = parse<{ indent?: number }>(
+      isBody(ref) ? this.doc.getParaPropertiesAt(ref.sec, i) : this.doc.getCellParaPropertiesAtByPath(ref.sec, ref.parent, this.path(ref, i)),
+    );
+    // rHWP 는 px 소수 한 자리로 돌려주므로 정확한 값이 아니다(±8). 다시 넣을 수 있게 짝수로.
+    return indentFromPx(p.indent ?? 0);
+  }
+
+  setParaIndent(ref: ListRef, i: number, indent: number): void {
+    const json = JSON.stringify({ indent });
+    if (isBody(ref)) this.doc.applyParaFormat(ref.sec, i, json);
+    else this.doc.applyParaFormatInCellByPath(ref.sec, ref.parent, this.path(ref, i), json);
   }
 
   /** 문단이 품은 컨트롤(표·그림·구역정의 등) 수. 본문 문단만 조회할 수 있다. */

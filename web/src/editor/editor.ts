@@ -9,7 +9,7 @@ import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, p
 import type { Tables } from '../../../src/shared/model.ts';
 import * as tops from '../../../src/shared/table-ops.ts';
 import type { Lists, ParaList } from '../../../src/shared/model.ts';
-import { validOverlay, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../../../src/shared/hwp-adapter.ts';
+import { validOverlay, FONT_SIZE_MIN, FONT_SIZE_MAX, SPACING_MIN, SPACING_MAX, INDENT_LIMIT, indentFromPx } from '../../../src/shared/hwp-adapter.ts';
 import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef } from '../../../src/shared/hwp-adapter.ts';
 import * as ops from '../../../src/shared/ops.ts';
 
@@ -84,7 +84,7 @@ export interface AwarenessLike {
   off(event: 'change', fn: () => void): void;
 }
 
-export type EditorEvent = 'doc' | 'selection' | 'awareness';
+export type EditorEvent = 'doc' | 'selection' | 'awareness' | 'notice';
 
 interface Composition {
   start: Y.RelativePosition;
@@ -109,6 +109,8 @@ export class Editor {
   readOnly = false;
   /** 고른 글자 없이 커서만 있을 때 고른 서식. 다음에 입력하는 글자에 입힌다(커서를 옮기면 사라짐). */
   pending: TextAttrs | null = null;
+  /** 잠깐 띄울 안내 (예: "자간 -3%"). 'notice' 이벤트와 함께 바뀐다. */
+  notice = '';
 
   private sel: { anchor: Y.RelativePosition; head: Y.RelativePosition } | null = null;
   private lastHead: EdPos | null = null;
@@ -513,6 +515,122 @@ export class Editor {
   setFontSize(pt: number): boolean {
     if (!Number.isFinite(pt)) return false;
     return this.applyAttrs({ fs: Math.round(pt * 10) * 10 });
+  }
+
+  private say(msg: string): void {
+    this.notice = msg;
+    this.emit('notice');
+  }
+
+  private fail(msg: string): string {
+    this.say(msg);
+    return msg;
+  }
+
+  /** rHWP 가 그리는 자간(%) — 리스트 key 의 문단 idx, 글자 c */
+  private spacingAt(key: string, idx: number, c: number): number {
+    const hp = this.hwpPos({ key, idx, off: c });
+    if (!hp) return 0;
+    try {
+      const len = this.adapter.paraLen(hp.ref, hp.idx);
+      return this.adapter.charProps(hp.ref, hp.idx, Math.min(hp.off, Math.max(0, len - 1))).spacings?.[0] ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 자간을 delta(%) 만큼 (한/글 Alt+Shift+N / Alt+Shift+W).
+   * 고른 글자(또는 고른 표 칸들)는 글자마다 지금 자간에서 더하고 빼며, 고른 것이 없으면 다음에 입력할 글자에.
+   */
+  adjustSpacing(delta: number): boolean {
+    if (this.readOnly) return false;
+    const clamp = (v: number): number => Math.max(SPACING_MIN, Math.min(SPACING_MAX, Math.round(v)));
+    // 바꿀 구간: [리스트, 문단, 시작, 끝]
+    const spans: [string, number, number, number][] = [];
+    const cs = this.cellSel;
+    const s = this.selection();
+    if (cs) {
+      for (const key of this.cellKeysIn(cs)) {
+        const list = this.list(key);
+        for (let i = 0; i < list.length; i++) spans.push([key, i, 0, this.textLen(key, i)]);
+      }
+    } else if (!s.collapsed) {
+      for (let i = s.start.idx; i <= s.end.idx; i++) {
+        spans.push([s.start.key, i, i === s.start.idx ? s.start.off : 0, i === s.end.idx ? s.end.off : this.textLen(s.start.key, i)]);
+      }
+    } else {
+      const cur = this.pending?.sp ?? this.spacingAt(s.head.key, s.head.idx, Math.max(0, s.head.off - 1));
+      const next = clamp(cur + delta);
+      this.pending = { ...this.pending, sp: next };
+      this.emit('selection');
+      this.say(`자간 ${next}% (다음에 입력할 글자)`);
+      return true;
+    }
+    // 글자 모양 구간마다 지금 자간을 읽고, 그 값에서 더하고 뺀다 (섞인 자간도 차이를 유지).
+    const edits: [string, number, number, number, number][] = [];
+    for (const [key, idx, from, to] of spans) {
+      if (to <= from) continue;
+      let pos = 0;
+      for (const op of ops.textDeltaOf(this.list(key), idx)) {
+        const a = Math.max(pos, from);
+        const b = Math.min(pos + op.insert.length, to);
+        pos += op.insert.length;
+        if (a >= b) continue;
+        edits.push([key, idx, a, b, clamp(this.spacingAt(key, idx, a) + delta)]);
+      }
+    }
+    if (!edits.length) return false;
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      for (const [key, idx, a, b, v] of edits) ops.formatRange(this.list(key), idx, a, idx, b, { sp: v });
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    const vals = [...new Set(edits.map((e) => e[4]))];
+    this.say(vals.length === 1 ? `자간 ${vals[0]}%` : `자간 ${delta > 0 ? '+' : ''}${delta}% (${Math.min(...vals)}~${Math.max(...vals)}%)`);
+    return true;
+  }
+
+  /**
+   * 한/글 Shift+Tab: 커서 자리에 맞춰 문단 내어쓰기 — 둘째 줄부터 커서 위치에서 시작한다.
+   * 고칠 수 없으면 이유를, 되면 null.
+   */
+  hangingIndentAtCaret(): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const { head } = this.selection();
+    const hp = this.hwpPos(head);
+    if (!hp) return this.fail('이 자리에서는 내어쓰기를 할 수 없습니다.');
+    let px: number;
+    try {
+      const caret = this.adapter.cursorRect(hp.ref, hp.idx, hp.off);
+      const first = this.adapter.cursorRect(hp.ref, hp.idx, 0);
+      px = Math.max(0, caret.x - first.x);
+    } catch {
+      return this.fail('이 자리에서는 내어쓰기를 할 수 없습니다.');
+    }
+    const indent = -Math.min(INDENT_LIMIT, indentFromPx(px));
+    this.setIndentAt(head, indent);
+    this.say(indent ? `내어쓰기 ${(px * 25.4 / 96).toFixed(1)}mm — 다음 줄을 커서 위치에 맞춤` : '내어쓰기 없앰');
+    return null;
+  }
+
+  /** 내어쓰기를 없앤다 — 다음 줄을 첫 줄 시작에 맞춘다 (Alt+Shift+Tab) */
+  clearHangingIndent(): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const { head } = this.selection();
+    if (!this.hwpPos(head)) return this.fail('이 자리에서는 내어쓰기를 풀 수 없습니다.');
+    this.setIndentAt(head, 0);
+    this.say('내어쓰기 없앰');
+    return null;
+  }
+
+  private setIndentAt(pos: EdPos, indent: number): void {
+    const list = this.list(pos.key);
+    this.undoManager.stopCapturing();
+    this.transact(() => ops.setIndent(list, pos.idx, indent));
+    this.undoManager.stopCapturing();
+    this.emit('selection');
   }
 
   /** 글자 크기를 목록의 다음(1)/이전(-1) 크기로. 목록 밖이면 1pt 씩. (Ctrl+] / Ctrl+[) */

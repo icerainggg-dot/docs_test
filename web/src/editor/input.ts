@@ -44,6 +44,12 @@ export function bindInput(editor: Editor, view: View): void {
   };
 
   ta.addEventListener('keydown', (e) => {
+    // 한/글 자간: Alt+Shift+N(좁게) / Alt+Shift+W(넓게). 한글 입력 상태여도 글쇠 자리(code)로 판단한다.
+    if (!composing && e.altKey && e.shiftKey && !mod(e) && (e.code === 'KeyN' || e.code === 'KeyW')) {
+      e.preventDefault();
+      editor.adjustSpacing(e.code === 'KeyN' ? -1 : 1);
+      return;
+    }
     if (composing || e.isComposing || e.keyCode === 229) return;
     const shift = e.shiftKey;
     let handled = true;
@@ -78,7 +84,10 @@ export function bindInput(editor: Editor, view: View): void {
         editor.enter();
         break;
       case 'Tab':
-        editor.type('\t');
+        // 한/글: Shift+Tab 은 커서 자리에 맞춰 내어쓰기(다음 줄 시작 맞추기), Alt+Shift+Tab 은 내어쓰기 없애기
+        if (shift && e.altKey) editor.clearHangingIndent();
+        else if (shift) editor.hangingIndentAtCaret();
+        else editor.type('\t');
         break;
       default:
         handled = mod(e) && !e.altKey && shortcut(e);

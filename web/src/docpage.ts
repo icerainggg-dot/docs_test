@@ -252,6 +252,9 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     tableBtn.disabled = !where().length;
   };
   cleanups.push(ed.on(refreshUi));
+  cleanups.push(ed.on((type) => {
+    if (type === 'notice' && ed.notice) flash(ed.notice);
+  }));
   refreshUi();
   return cleanup;
 }
