@@ -4,6 +4,8 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { UserStore, UserError, SESSION_DAYS } from './users.ts';
 import type { User } from './users.ts';
+import type { OrgStore } from './org.ts';
+import type { SettingsStore } from './settings.ts';
 
 export const COOKIE = 'hwpx_sid';
 
@@ -41,6 +43,10 @@ export function sameOrigin(origin: string | null | undefined, host: string | nul
 
 export interface AuthOptions {
   users: UserStore;
+  /** 가입할 때 고르는 부서 (관리자가 등록한 조직도) */
+  org: OrgStore;
+  /** 가입 승인 설정 */
+  settings: SettingsStore;
   /** 스스로 가입할 수 있는지 */
   signup: boolean;
   /** HTTPS 에서만 쿠키를 보낸다 */
@@ -66,7 +72,7 @@ class Throttle {
   }
 }
 
-export function authRouter({ users, signup, secureCookie }: AuthOptions): express.Router {
+export function authRouter({ users, org, settings, signup, secureCookie }: AuthOptions): express.Router {
   const r = express.Router();
   const throttle = new Throttle();
 
@@ -94,11 +100,49 @@ export function authRouter({ users, signup, secureCookie }: AuthOptions): expres
     res.json({ user, signup });
   });
 
+  // 가입 화면에 필요한 것: 가입할 수 있는지, 승인이 필요한지, 고를 수 있는 부서
+  r.get('/signup-info', async (req, res, next) => {
+    try {
+      const first = (await users.count()) === 0;
+      const { signupApproval } = await settings.get();
+      const depts = signup ? (await org.list()).map(({ id, name, parentId, order }) => ({ id, name, parentId, order })) : [];
+      res.json({ open: signup, approval: signupApproval && !first, first, depts });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // 아이디(사번) 확인: 형식과 중복
+  r.get('/check-username', async (req, res, next) => {
+    try {
+      if (!signup) throw new UserError('가입이 닫혀 있습니다.', 403);
+      const problem = await users.usernameProblem(String(req.query.u ?? ''));
+      res.json(problem ? { ok: false, error: problem.message } : { ok: true });
+    } catch (e) {
+      next(e);
+    }
+  });
+
   r.post('/signup', express.json({ limit: '10kb' }), async (req, res, next) => {
     try {
       if (!signup) throw new UserError('가입이 닫혀 있습니다. 관리자에게 계정을 요청하세요.', 403);
-      const { username = '', name = '', password = '' } = body(req);
-      const user = await users.create(username, name, password);
+      const { username = '', name = '', password = '', deptId = '' } = body(req);
+      // 아이디(사번) 형식·중복을 먼저 알려 준다.
+      const problem = await users.usernameProblem(username);
+      if (problem) throw problem;
+      // 부서는 관리자가 등록한 부서 중에서 고른다. 첫 계정(관리자)은 부서가 아직 없을 수 있다.
+      const first = (await users.count()) === 0;
+      const dept = deptId ? await org.get(deptId) : null;
+      if (deptId && !dept) throw new UserError('고른 부서를 찾을 수 없습니다. 화면을 새로 고친 뒤 다시 고르세요.');
+      if (!dept && !first) {
+        throw new UserError((await org.list()).length ? '부서를 고르세요.' : '관리자가 아직 부서를 등록하지 않아 가입할 수 없습니다. 관리자에게 문의하세요.');
+      }
+      const { signupApproval } = await settings.get();
+      const user = await users.create(username, name, password, { deptId: dept?.id ?? null, pending: signupApproval });
+      if (user.pending) {
+        res.status(202).json({ pending: true, message: '가입 신청을 받았습니다. 관리자가 승인하면 로그인할 수 있습니다.' });
+        return;
+      }
       setCookie(res, await users.startSession(user.id));
       res.status(201).json({ user });
     } catch (e) {
@@ -111,14 +155,15 @@ export function authRouter({ users, signup, secureCookie }: AuthOptions): expres
       const { username = '', password = '' } = body(req);
       const key = `${username.trim().toLowerCase()}|${req.ip}`;
       if (!throttle.check(key)) throw new UserError('로그인 시도가 너무 많습니다. 15분 뒤에 다시 하세요.', 429);
-      const user = await users.verify(username, password);
-      if (!user) {
+      const checked = await users.check(username, password);
+      if (!checked) {
         throttle.fail(key);
         throw new UserError('아이디나 암호가 맞지 않습니다.', 401);
       }
       throttle.clear(key);
-      setCookie(res, await users.startSession(user.id));
-      res.json({ user });
+      if ('pending' in checked) throw new UserError('가입 승인을 기다리고 있습니다. 관리자가 승인하면 로그인할 수 있습니다.', 403);
+      setCookie(res, await users.startSession(checked.user.id));
+      res.json({ user: checked.user });
     } catch (e) {
       next(e);
     }

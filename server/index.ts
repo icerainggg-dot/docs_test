@@ -33,6 +33,7 @@ import { OrgStore } from './org.ts';
 import { Access, atLeast } from './access.ts';
 import type { Grant, Role, Who } from './access.ts';
 import { adminRouter } from './admin.ts';
+import { SettingsStore } from './settings.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -79,6 +80,7 @@ export interface CoeditServer {
   users: UserStore;
   folders: FolderStore;
   org: OrgStore;
+  settings: SettingsStore;
   access: Access;
   readonly redirectPort: number | null;
   listen(port?: number, host?: string): Promise<number>;
@@ -135,6 +137,7 @@ export async function createServer({
   const users = new UserStore(dataDir);
   const folders = new FolderStore(dataDir);
   const org = new OrgStore(dataDir);
+  const settings = new SettingsStore(dataDir);
   const access = new Access(folders, org, users);
 
   // XLSX 해석 결과는 문서마다 한 번만 읽는다.
@@ -221,7 +224,7 @@ export async function createServer({
     next();
   });
   app.use('/api', checkOrigin);
-  app.use('/api/auth', authRouter({ users, signup, secureCookie }));
+  app.use('/api/auth', authRouter({ users, org, settings, signup, secureCookie }));
 
   const api = express.Router();
   api.use(requireUser(users));
@@ -588,7 +591,7 @@ export async function createServer({
     res.json(await org.list());
   }));
 
-  api.use('/admin', adminRouter({ users, org, folders, store, recheck }));
+  api.use('/admin', adminRouter({ users, org, folders, store, settings, signup, recheck }));
 
   app.use('/api', api);
   app.use('/api', (req, res) => {
@@ -680,6 +683,7 @@ export async function createServer({
     users,
     folders,
     org,
+    settings,
     access,
     async listen(port = Number(process.env.PORT) || 8787, host = process.env.HOST || '0.0.0.0') {
       server.configuration.address = host;
@@ -717,7 +721,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log(`동시편집 서버: ${secure ? 'https' : 'http'}://localhost:${port}`);
   if (!secure) console.log('HTTPS 로 서비스하려면 TLS_CERT_FILE·TLS_KEY_FILE 을 지정하세요 (README 참고).');
   if ((await srv.users.count()) === 0) {
-    console.log('아직 계정이 없습니다. 화면에서 가입하면 첫 계정이 관리자가 됩니다. 또는 `node scripts/users.ts add <아이디> <이름> <암호> --admin`');
+    console.log('아직 계정이 없습니다. 화면에서 가입하면 첫 계정이 관리자가 됩니다. 또는 `node scripts/users.ts add <사번> <이름> <암호> --admin`');
   }
   const stop = async (): Promise<void> => {
     await srv.close();

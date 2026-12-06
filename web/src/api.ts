@@ -52,6 +52,25 @@ export interface AdminUser {
   active: boolean;
   source: 'local' | 'sso';
   externalId: string | null;
+  /** 가입 신청 뒤 승인을 기다리는 중 */
+  pending: boolean;
+  createdAt: string;
+}
+
+/** 가입 화면에 필요한 정보 */
+export interface SignupInfo {
+  open: boolean;
+  /** 가입하면 관리자 승인을 기다린다 */
+  approval: boolean;
+  /** 아직 계정이 없음 (첫 가입자가 관리자) */
+  first: boolean;
+  depts: Pick<Department, 'id' | 'name' | 'parentId' | 'order'>[];
+}
+
+export interface AdminSettings {
+  signupApproval: boolean;
+  /** 스스로 가입할 수 있는지 (서버 환경변수 SIGNUP) */
+  signupOpen: boolean;
 }
 
 /** 서버의 문서 정보 */
@@ -129,8 +148,13 @@ export const api = {
   },
   login: (username: string, password: string): Promise<{ user: Me }> =>
     send('/api/auth/login', 'POST', { username, password }).then((r) => json<{ user: Me }>(r)),
-  signup: (username: string, name: string, password: string): Promise<{ user: Me }> =>
-    send('/api/auth/signup', 'POST', { username, name, password }).then((r) => json<{ user: Me }>(r)),
+  signupInfo: (): Promise<SignupInfo> => fetch('/api/auth/signup-info').then((r) => json<SignupInfo>(r)),
+  /** 아이디(사번) 형식·중복 확인 */
+  checkUsername: (u: string): Promise<{ ok: boolean; error?: string }> =>
+    fetch(`/api/auth/check-username?u=${encodeURIComponent(u)}`).then((r) => json<{ ok: boolean; error?: string }>(r)),
+  /** 가입. 관리자 승인이 필요하면 { pending: true } */
+  signup: (username: string, name: string, password: string, deptId: string): Promise<{ user?: Me; pending?: boolean; message?: string }> =>
+    send('/api/auth/signup', 'POST', { username, name, password, deptId }).then((r) => json<{ user?: Me; pending?: boolean; message?: string }>(r)),
   logout: (): Promise<Response> => send('/api/auth/logout', 'POST'),
   /** 권한 줄 사람·부서 찾기 */
   people: (q: string): Promise<{ users: Person[]; depts: { id: string; name: string; path: string }[] }> =>
@@ -172,8 +196,14 @@ export const api = {
     users: (): Promise<AdminUser[]> => fetch('/api/admin/users').then((r) => json<AdminUser[]>(r)),
     createUser: (u: { username: string; name: string; password: string; deptId: string | null; title: string; role: 'admin' | 'user' }): Promise<AdminUser> =>
       send('/api/admin/users', 'POST', u).then((r) => json<AdminUser>(r)),
-    updateUser: (id: string, patch: Partial<Omit<AdminUser, 'id' | 'username' | 'source'>> & { password?: string }): Promise<AdminUser> =>
+    updateUser: (id: string, patch: Partial<Omit<AdminUser, 'id' | 'username' | 'source' | 'pending' | 'createdAt'>> & { password?: string }): Promise<AdminUser> =>
       send(`/api/admin/users/${id}`, 'PATCH', patch).then((r) => json<AdminUser>(r)),
+    approveUser: (id: string): Promise<AdminUser> => send(`/api/admin/users/${id}/approve`, 'POST').then((r) => json<AdminUser>(r)),
+    /** 가입 신청 거절 (신청한 계정을 지운다) */
+    rejectUser: (id: string): Promise<null> => send(`/api/admin/users/${id}`, 'DELETE').then((r) => json<null>(r)),
+    settings: (): Promise<AdminSettings> => fetch('/api/admin/settings').then((r) => json<AdminSettings>(r)),
+    updateSettings: (patch: { signupApproval?: boolean }): Promise<AdminSettings> =>
+      send('/api/admin/settings', 'PATCH', patch).then((r) => json<AdminSettings>(r)),
     org: (): Promise<Department[]> => fetch('/api/admin/org').then((r) => json<Department[]>(r)),
     createDept: (name: string, parentId: string | null): Promise<Department> =>
       send('/api/admin/org', 'POST', { name, parentId }).then((r) => json<Department>(r)),

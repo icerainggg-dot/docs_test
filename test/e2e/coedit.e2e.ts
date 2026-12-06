@@ -121,9 +121,9 @@ function anonStatus(p: string, method = 'GET'): Promise<number> {
 const browser = await chromium.launch();
 let failed = false;
 
-await srv.users.create('garam', '김가람', 'password1234');
-await srv.users.create('narae', '이나래', 'password1234');
-await srv.users.create('daon', '박다온', 'password1234');
+await srv.users.create('20250101', '김가람', 'password1234');
+await srv.users.create('20250102', '이나래', 'password1234');
+await srv.users.create('20250103', '박다온', 'password1234');
 const ids = Object.fromEntries((await srv.users.list()).map((u) => [u.username, u.id]));
 
 const waitFor = async (fn: () => boolean | Promise<boolean>, what: string, ms = 8000): Promise<void> => {
@@ -242,9 +242,9 @@ const shown = (page: Page, sheet: number, row: number, col: number): Promise<str
   page.evaluate(([s, r, c]: [number, number, number]) => window.__sheet!.display(s, r, c).text, [sheet, row, col] as [number, number, number]);
 
 try {
-  const garam = await login('garam');
-  const narae = await login('narae');
-  const daon = await login('daon');
+  const garam = await login('20250101');
+  const narae = await login('20250102');
+  const daon = await login('20250103');
 
   // ── 1) HWPX: 올리기 → 공유 → 동시편집 ──
   const hwpxId = await upload(garam, '시험 서식.hwpx', sampleHwpx());
@@ -575,19 +575,22 @@ try {
   // ── 5) 관리자: 조직도를 만들고 다온을 부서에 넣는다 ──
   await garam.goto(`${origin}/#/admin`);
   await garam.waitForSelector('.org-list');
-  garam.once('dialog', (d) => void d.accept('기획조정실'));
+  // 새 행에 바로 입력하고 Enter(행 저장), 하위 부서는 행의 「저장」 버튼으로
   await garam.getByRole('button', { name: '+ 최상위 부서' }).click();
-  await garam.waitForSelector('.org-list >> text=기획조정실');
-  garam.once('dialog', (d) => void d.accept('정보화담당관'));
+  await garam.keyboard.type('기획조정실');
+  await garam.keyboard.press('Enter');
+  await garam.waitForSelector('.org-row:not(.draft) input[value="기획조정실"]');
   await garam.getByRole('button', { name: '+ 하위 부서' }).click();
-  await garam.waitForSelector('.org-list >> text=정보화담당관');
+  await garam.keyboard.type('정보화담당관');
+  await garam.locator('.org-row.draft button.primary').click(); // 그 행의 「저장」
+  await garam.waitForSelector('.org-row:not(.draft) input[value="정보화담당관"]');
   await garam.getByLabel('박다온 부서').selectOption({ label: '　정보화담당관' });
-  await waitFor(async () => (await srv.users.get(ids.daon!))?.deptId !== null, '부서 지정');
+  await waitFor(async () => (await srv.users.get(ids['20250103']!))?.deptId !== null, '부서 지정');
   // 부서를 바꾸면 목록을 다시 그리므로, 다시 그려진 뒤에 직위를 넣는다.
   await waitFor(async () => (await garam.locator('.org-list >> text=1명').count()) === 1, '목록 다시 그리기');
   await garam.getByLabel('박다온 직위').fill('주무관');
   await garam.keyboard.press('Tab');
-  await waitFor(async () => (await srv.users.get(ids.daon!))?.title === '주무관', '직위 지정');
+  await waitFor(async () => (await srv.users.get(ids['20250103']!))?.title === '주무관', '직위 지정');
   if (shots) await garam.screenshot({ path: path.join(shots, '6-admin.png') });
 
   // ── 6) 폴더 권한을 사람 대신 부서(보기)로 → 다온은 보기 전용으로 열린다 ──

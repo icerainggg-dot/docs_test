@@ -12,7 +12,7 @@ export type UserRole = 'admin' | 'user';
 
 export interface User {
   id: string;
-  /** 로그인 아이디 (영문 소문자·숫자·._-) */
+  /** 로그인 아이디. 이 서버에서 만드는 계정은 사번(숫자 8~10자리), SSO 계정은 외부 시스템의 아이디 */
   username: string;
   /** 화면에 보이는 이름 */
   name: string;
@@ -29,6 +29,8 @@ export interface User {
   source: 'local' | 'sso';
   /** 외부 시스템의 사람 id (사번 등) */
   externalId?: string;
+  /** 가입 신청 뒤 관리자 승인을 기다리는 계정 (로그인할 수 없다) */
+  pending: boolean;
 }
 
 interface StoredUser extends User {
@@ -41,7 +43,11 @@ interface Session {
   expires: number;
 }
 
+/** SSO·인사 시스템에서 들어오는 아이디 */
 export const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+/** 이 서버에서 만드는 계정의 아이디: 사번 (숫자 8~10자리) */
+export const EMPLOYEE_NO_RE = /^\d{8,10}$/;
+export const EMPLOYEE_NO_MESSAGE = '아이디는 사번(숫자 8~10자리)으로 입력하세요.';
 export const SESSION_DAYS = 14;
 
 const scryptAsync = (password: string, salt: Buffer): Promise<Buffer> =>
@@ -65,7 +71,12 @@ export interface UserPatch {
   active?: boolean;
   password?: string;
   externalId?: string;
+  /** 승인만 할 수 있다 (false) */
+  pending?: false;
 }
+
+/** 아이디·암호 확인 결과 */
+export type LoginCheck = { user: User } | { pending: true } | null;
 
 export class UserStore {
   private readonly usersFile: string;
@@ -95,6 +106,7 @@ export class UserStore {
         u.title ??= '';
         u.active ??= true;
         u.source ??= 'local';
+        u.pending ??= false;
       });
       try {
         const raw = JSON.parse(await readFile(this.sessionsFile, 'utf8')) as Record<string, Session>;
@@ -137,6 +149,7 @@ export class UserStore {
       title: u.title,
       active: u.active,
       source: u.source,
+      pending: u.pending,
     };
     if (u.externalId) out.externalId = u.externalId;
     return out;
@@ -162,13 +175,30 @@ export class UserStore {
     return this.users.length;
   }
 
-  /** 새 계정. 이 서버의 첫 계정은 관리자가 된다. */
-  async create(username: string, name: string, password: string, opts: { role?: UserRole; deptId?: string | null; title?: string } = {}): Promise<User> {
+  /** 아이디가 사번 형식인지와 이미 쓰는 아이디인지 (승인 대기 중인 신청 포함). 문제가 없으면 null. */
+  async usernameProblem(username: string): Promise<UserError | null> {
     await this.load();
-    username = username.trim().toLowerCase();
-    if (!USERNAME_RE.test(username)) throw new UserError('아이디는 영문 소문자·숫자·마침표·밑줄·하이픈으로 3~32자여야 합니다.');
+    username = String(username ?? '').trim().toLowerCase();
+    if (!EMPLOYEE_NO_RE.test(username)) return new UserError(EMPLOYEE_NO_MESSAGE);
+    if (this.users.some((u) => u.username === username)) return new UserError('이미 사용 중인 아이디(사번)입니다.', 409);
+    return null;
+  }
+
+  /**
+   * 새 계정. 아이디는 사번(숫자 8~10자리)이고 같은 아이디는 만들 수 없다.
+   * 이 서버의 첫 계정은 관리자가 되고, 승인 대기(pending)가 되지 않는다.
+   */
+  async create(
+    username: string,
+    name: string,
+    password: string,
+    opts: { role?: UserRole; deptId?: string | null; title?: string; pending?: boolean } = {},
+  ): Promise<User> {
+    await this.load();
+    username = String(username ?? '').trim().toLowerCase();
+    const problem = await this.usernameProblem(username);
+    if (problem) throw problem;
     UserStore.checkPassword(password);
-    if (this.users.some((u) => u.username === username)) throw new UserError('이미 있는 아이디입니다.', 409);
     const salt = randomBytes(16);
     const hash = await scryptAsync(password, salt);
     const user: StoredUser = {
@@ -181,6 +211,7 @@ export class UserStore {
       title: (opts.title ?? '').trim().slice(0, 40),
       active: true,
       source: 'local',
+      pending: this.users.length > 0 && opts.pending === true,
       salt: salt.toString('base64'),
       hash: hash.toString('base64'),
     };
@@ -207,6 +238,7 @@ export class UserStore {
     if (patch.title !== undefined) u.title = String(patch.title).trim().slice(0, 40);
     if (patch.role !== undefined) u.role = patch.role === 'admin' ? 'admin' : 'user';
     if (patch.externalId !== undefined) u.externalId = patch.externalId || undefined;
+    if (patch.pending === false) u.pending = false;
     if (patch.active !== undefined && patch.active !== u.active) {
       u.active = patch.active;
       if (!u.active) endSessions = true;
@@ -221,6 +253,16 @@ export class UserStore {
     if (endSessions) for (const [k, s] of this.sessions) if (s.userId === u.id) this.sessions.delete(k);
     await Promise.all([this.saveUsers(), endSessions ? this.saveSessions() : Promise.resolve()]);
     return UserStore.pub(u);
+  }
+
+  /** 계정을 지운다 (가입 신청 거절). 그 사람의 로그인도 모두 끊는다. */
+  async remove(id: string): Promise<void> {
+    await this.load();
+    const before = this.users.length;
+    this.users = this.users.filter((u) => u.id !== id);
+    if (this.users.length === before) throw new UserError('사람을 찾을 수 없습니다.', 404);
+    for (const [k, s] of this.sessions) if (s.userId === id) this.sessions.delete(k);
+    await Promise.all([this.saveUsers(), this.saveSessions()]);
   }
 
   /**
@@ -246,6 +288,7 @@ export class UserStore {
         active: p.active ?? true,
         source: 'sso',
         externalId: p.externalId,
+        pending: false,
       };
       this.users.push(u);
       await this.saveUsers();
@@ -254,8 +297,11 @@ export class UserStore {
     return { user: await this.update(u.id, { name: p.name, deptId: p.deptId, title: p.title ?? u.title, active: p.active ?? u.active }), created };
   }
 
-  /** 아이디·암호 확인. 틀리거나 사용 중지된 계정이면 null. */
-  async verify(username: string, password: string): Promise<User | null> {
+  /**
+   * 아이디·암호 확인. 틀리거나 사용 중지된 계정이면 null.
+   * 암호는 맞지만 가입 승인을 기다리는 계정이면 { pending: true }.
+   */
+  async check(username: string, password: string): Promise<LoginCheck> {
     await this.load();
     const u = this.users.find((x) => x.username === username.trim().toLowerCase());
     // 없는 아이디도 같은 시간이 걸리게 한다.
@@ -263,7 +309,14 @@ export class UserStore {
     const hash = await scryptAsync(password, salt);
     if (!u || !u.hash || !u.active) return null;
     const want = Buffer.from(u.hash, 'base64');
-    return want.length === hash.length && timingSafeEqual(want, hash) ? UserStore.pub(u) : null;
+    if (want.length !== hash.length || !timingSafeEqual(want, hash)) return null;
+    return u.pending ? { pending: true } : { user: UserStore.pub(u) };
+  }
+
+  /** 아이디·암호 확인. 틀리거나 사용 중지·승인 대기 중인 계정이면 null. */
+  async verify(username: string, password: string): Promise<User | null> {
+    const r = await this.check(username, password);
+    return r && 'user' in r ? r.user : null;
   }
 
   async get(id: string): Promise<User | null> {
@@ -289,7 +342,7 @@ export class UserStore {
     const needle = q.trim().toLowerCase();
     if (!needle) return [];
     return this.users
-      .filter((u) => u.active && (u.username.includes(needle) || u.name.toLowerCase().includes(needle)))
+      .filter((u) => u.active && !u.pending && (u.username.includes(needle) || u.name.toLowerCase().includes(needle)))
       .slice(0, limit)
       .map(UserStore.pub);
   }
@@ -318,6 +371,6 @@ export class UserStore {
       return null;
     }
     const u = await this.get(s.userId);
-    return u?.active ? u : null;
+    return u?.active && !u.pending ? u : null;
   }
 }

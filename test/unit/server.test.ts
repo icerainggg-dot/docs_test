@@ -31,16 +31,16 @@ test('로그인: 가입·로그인·로그아웃, 잘못된 요청 막기', asyn
 
     const bad = await anon.json('/api/auth/signup', 'POST', { username: 'A B', name: '가', password: 'password1234' });
     assert.equal(bad.status, 400);
-    const short = await anon.json('/api/auth/signup', 'POST', { username: 'kim', name: '김', password: 'short' });
+    const short = await anon.json('/api/auth/signup', 'POST', { username: '20240001', name: '김', password: 'short' });
     assert.equal(short.status, 400);
 
-    const kim = await new Agent(t.origin).signup('kim', '김가람');
+    const kim = await new Agent(t.origin).signup('20240001', '김가람');
     assert.ok(kim.cookie.startsWith('hwpx_sid='));
-    assert.equal((await new Agent(t.origin).json('/api/auth/signup', 'POST', { username: 'kim', name: '또', password: 'password1234' })).status, 409);
+    assert.equal((await new Agent(t.origin).json('/api/auth/signup', 'POST', { username: '20240001', name: '또', password: 'password1234' })).status, 409);
 
     const again = new Agent(t.origin);
-    assert.equal((await again.json('/api/auth/login', 'POST', { username: 'kim', password: 'wrong-password' })).status, 401);
-    assert.equal((await again.json('/api/auth/login', 'POST', { username: 'KIM', password: 'password1234' })).status, 200);
+    assert.equal((await again.json('/api/auth/login', 'POST', { username: '20240001', password: 'wrong-password' })).status, 401);
+    assert.equal((await again.json('/api/auth/login', 'POST', { username: ' 20240001 ', password: 'password1234' })).status, 200);
     const who = (await (await again.fetch('/api/auth/me')).json()) as { user: { name: string } };
     assert.equal(who.user.name, '김가람');
 
@@ -54,18 +54,18 @@ test('로그인: 가입·로그인·로그아웃, 잘못된 요청 막기', asyn
 
     // 같은 아이디로 계속 틀리면 잠시 막는다.
     const brute = new Agent(t.origin);
-    for (let i = 0; i < 10; i++) await brute.json('/api/auth/login', 'POST', { username: 'kim', password: `x${i}xxxxxxx` });
-    assert.equal((await brute.json('/api/auth/login', 'POST', { username: 'kim', password: 'password1234' })).status, 429);
+    for (let i = 0; i < 10; i++) await brute.json('/api/auth/login', 'POST', { username: '20240001', password: `x${i}xxxxxxx` });
+    assert.equal((await brute.json('/api/auth/login', 'POST', { username: '20240001', password: 'password1234' })).status, 429);
   } finally {
     await t.close();
   }
 
   const closed = await startServer({ signup: false });
   try {
-    const r = await new Agent(closed.origin).json('/api/auth/signup', 'POST', { username: 'lee', name: '이', password: 'password1234' });
+    const r = await new Agent(closed.origin).json('/api/auth/signup', 'POST', { username: '20240002', name: '이', password: 'password1234' });
     assert.equal(r.status, 403);
-    await closed.srv.users.create('lee', '이나래', 'password1234');
-    assert.equal((await new Agent(closed.origin).json('/api/auth/login', 'POST', { username: 'lee', password: 'password1234' })).status, 200);
+    await closed.srv.users.create('20240002', '이나래', 'password1234');
+    assert.equal((await new Agent(closed.origin).json('/api/auth/login', 'POST', { username: '20240002', password: 'password1234' })).status, 200);
   } finally {
     await closed.close();
   }
@@ -74,9 +74,9 @@ test('로그인: 가입·로그인·로그아웃, 잘못된 요청 막기', asyn
 test('편집 권한: 올린 사람이 지정한 사람만 열고 고칠 수 있다', async () => {
   const t = await startServer();
   try {
-    const owner = await new Agent(t.origin).signup('owner', '박소유');
-    const bob = await new Agent(t.origin).signup('bob', '최편집');
-    const carol = await new Agent(t.origin).signup('carol', '정제삼');
+    const owner = await new Agent(t.origin).signup('20240011', '박소유');
+    const bob = await new Agent(t.origin).signup('20240012', '최편집');
+    const carol = await new Agent(t.origin).signup('20240013', '정제삼');
 
     const created = await upload(owner, '예산.xlsx', await sampleXlsx());
     assert.equal(created.status, 201);
@@ -94,7 +94,7 @@ test('편집 권한: 올린 사람이 지정한 사람만 열고 고칠 수 있�
 
     // 사람 찾기 → 편집 권한 주기
     const found = (await (await owner.fetch('/api/people?q=편집')).json()) as { users: { id: string; username: string }[] };
-    assert.deepEqual(found.users.map((u) => u.username), ['bob']);
+    assert.deepEqual(found.users.map((u) => u.username), ['20240012']);
     const grant = (id: string, role = 'edit'): { type: string; id: string; role: string } => ({ type: 'user', id, role });
     const share = await owner.json(`/api/docs/${doc.id}/shares`, 'PUT', { grants: [grant(bob.id), grant('u-없는사람'), grant(owner.id)] });
     assert.equal(share.status, 200);
@@ -167,8 +167,8 @@ test('HWPX: 올리기 → 두 사람이 동시편집 → 저장·내보내기·W
   const webdav = new WebDav(`http://127.0.0.1:${(dav.address() as AddressInfo).port}/dav/공동편집/`, 'bot', 'pw');
   const t = await startServer({ webdav });
   try {
-    const kim = await new Agent(t.origin).signup('kim', '김가람');
-    const lee = await new Agent(t.origin).signup('lee', '이나래');
+    const kim = await new Agent(t.origin).signup('20240001', '김가람');
+    const lee = await new Agent(t.origin).signup('20240002', '이나래');
     assert.equal((await upload(kim, 'x.hwpx', new Uint8Array([1, 2, 3, 4]))).status, 400);
     assert.equal((await upload(kim, '옛날.xls', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0]))).status, 400);
 
@@ -222,8 +222,8 @@ test('HWPX: 올리기 → 두 사람이 동시편집 → 저장·내보내기·W
 test('XLSX: 올리기 → 두 사람이 셀을 고침 → 저장된 파일에 반영', async () => {
   const t = await startServer();
   try {
-    const kim = await new Agent(t.origin).signup('kim', '김가람');
-    const lee = await new Agent(t.origin).signup('lee', '이나래');
+    const kim = await new Agent(t.origin).signup('20240001', '김가람');
+    const lee = await new Agent(t.origin).signup('20240002', '이나래');
     const meta = (await (await upload(kim, '예산.xlsx', await sampleXlsx())).json()) as DocInfo;
     await kim.json(`/api/docs/${meta.id}/shares`, 'PUT', { grants: [{ type: 'user', id: lee.id, role: 'edit' }] });
 

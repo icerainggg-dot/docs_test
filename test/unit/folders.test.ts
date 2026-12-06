@@ -28,10 +28,10 @@ const dept = (id: string, role = 'edit'): object => ({ type: 'dept', id, role })
 test('업무 폴더: 3단계까지, 위 폴더 권한은 아래로 이어진다', async () => {
   const t = await startServer();
   try {
-    const lead = await new Agent(t.origin).signup('lead', '팀장');
-    const mate = await new Agent(t.origin).signup('mate', '팀원');
-    const guest = await new Agent(t.origin).signup('guest', '참관인');
-    const other = await new Agent(t.origin).signup('other', '외부인');
+    const lead = await new Agent(t.origin).signup('20240021', '팀장');
+    const mate = await new Agent(t.origin).signup('20240022', '팀원');
+    const guest = await new Agent(t.origin).signup('20240023', '참관인');
+    const other = await new Agent(t.origin).signup('20240024', '외부인');
 
     assert.equal((await lead.json('/api/folders', 'POST', { name: '   ' })).status, 400);
     const top = await json<FolderInfo>(await lead.json('/api/folders', 'POST', { name: '2027 예산' }));
@@ -107,9 +107,9 @@ test('업무 폴더: 3단계까지, 위 폴더 권한은 아래로 이어진다'
 test('부서 단위 권한: 하위 부서까지, 조직도가 바뀌면 권한도 따라간다', async () => {
   const t = await startServer();
   try {
-    const admin = await new Agent(t.origin).signup('admin', '관리자'); // 첫 계정 = 관리자
-    const kim = await new Agent(t.origin).signup('kim', '김정보');
-    const lee = await new Agent(t.origin).signup('lee', '이기획');
+    const admin = await new Agent(t.origin).signup('20240031', '관리자'); // 첫 계정 = 관리자
+    const kim = await new Agent(t.origin).signup('20240032', '김정보');
+    const lee = await new Agent(t.origin).signup('20240033', '이기획');
 
     const mk = async (name: string, parentId: string | null = null): Promise<{ id: string }> =>
       json(await admin.json('/api/admin/org', 'POST', { name, parentId }));

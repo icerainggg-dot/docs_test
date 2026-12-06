@@ -16,9 +16,14 @@ export interface TestServer {
   close(): Promise<void>;
 }
 
-export async function startServer(opts: ServerOptions = {}): Promise<TestServer> {
+/** 가입할 때 고를 부서 (관리자가 등록해 둔 것처럼 미리 만든다). seedDept: false 면 만들지 않는다. */
+export const SEED_DEPT = '시험부서';
+
+export async function startServer(opts: ServerOptions & { seedDept?: boolean } = {}): Promise<TestServer> {
+  const { seedDept = true, ...rest } = opts;
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'coedit-'));
-  const srv = await createServer({ dataDir, debounce: 50, maxDebounce: 200, log: quiet, webDir: '/nonexistent', webdav: null, ...opts });
+  const srv = await createServer({ dataDir, debounce: 50, maxDebounce: 200, log: quiet, webDir: '/nonexistent', webdav: null, ...rest });
+  if (seedDept) await srv.org.create(SEED_DEPT, null);
   const port = await srv.listen(0, '127.0.0.1');
   return {
     srv,
@@ -55,8 +60,13 @@ export class Agent {
     return this.fetch(p, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   }
 
-  async signup(username: string, name = username, password = 'password1234'): Promise<this> {
-    const res = await this.json('/api/auth/signup', 'POST', { username, name, password });
+  /** 가입. 부서를 주지 않으면 가입 화면에 나오는 첫 부서를 고른다. */
+  async signup(username: string, name = username, password = 'password1234', deptId?: string): Promise<this> {
+    if (deptId === undefined) {
+      const info = (await (await this.fetch('/api/auth/signup-info')).json()) as { depts: { id: string }[] };
+      deptId = info.depts[0]?.id ?? '';
+    }
+    const res = await this.json('/api/auth/signup', 'POST', { username, name, password, deptId });
     if (res.status !== 201) throw new Error(`가입 실패 ${res.status}: ${await res.text()}`);
     this.id = ((await res.json()) as { user: { id: string } }).user.id;
     return this;

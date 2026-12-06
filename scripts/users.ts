@@ -1,5 +1,5 @@
 // 계정 관리 (서버 컴퓨터에서 실행). 화면의 관리자 메뉴로도 같은 일을 할 수 있다.
-//   node scripts/users.ts add <아이디> <이름> <암호> [--admin]
+//   node scripts/users.ts add <사번> <이름> <암호> [--admin]   (아이디 = 사번, 숫자 8~10자리)
 //   node scripts/users.ts passwd <아이디> <새 암호>
 //   node scripts/users.ts admin <아이디>          관리자로 지정
 //   node scripts/users.ts list
@@ -15,7 +15,7 @@ const [cmd, ...args] = argv.filter((a) => a !== '--admin');
 
 const usage = (): void => {
   console.log(
-    '사용법:\n  node scripts/users.ts add <아이디> <이름> <암호> [--admin]\n  node scripts/users.ts passwd <아이디> <새 암호>\n  node scripts/users.ts admin <아이디>\n  node scripts/users.ts list',
+    '사용법:\n  node scripts/users.ts add <사번(숫자 8~10자리)> <이름> <암호> [--admin]\n  node scripts/users.ts passwd <아이디> <새 암호>\n  node scripts/users.ts admin <아이디>\n  node scripts/users.ts list',
   );
   process.exitCode = 1;
 };

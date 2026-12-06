@@ -560,11 +560,44 @@ input {
   font-size: 13px;
   color: var(--muted);
 }
-.field input {
+.field input,
+.field select {
+  width: 100%;
   padding: 9px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+.field-msg {
+  margin: 0;
+  min-height: 1.4em;
+  font-size: 12px;
+  color: var(--muted);
+}
+.field-msg:empty {
+  min-height: 0;
+}
+.field-msg.ok {
+  color: #2b8a3e;
+}
+.field-msg.err {
+  color: var(--danger);
+}
+@media (prefers-color-scheme: dark) {
+  .field-msg.ok {
+    color: #69db7c;
+  }
+}
+.hint.notice {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--ink);
+}
+.hint.notice[hidden] {
+  display: none;
 }
 .linklike {
   align-self: flex-start;
@@ -1141,12 +1174,86 @@ select.move {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 6px 0 6px calc(var(--lv, 0) * 22px);
+  padding: 6px 6px 6px calc(6px + var(--lv, 0) * 22px);
   border-top: 1px solid var(--line);
 }
+.org-list li.dirty {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.org-list li.draft {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.org-list li.failed {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
 .dname {
-  flex: 1 1 180px;
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   font-weight: 600;
+}
+.branch {
+  color: var(--muted);
+  font-weight: 400;
+}
+.admin input.dname-in {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 280px;
+  font-weight: 600;
+}
+.org-list li.dirty input.dname-in,
+.org-list li.draft input.dname-in {
+  border-color: var(--accent);
+}
+.org-list li.failed input.dname-in {
+  border-color: var(--danger);
+}
+.dcount.new {
+  color: var(--accent);
+  font-weight: 600;
+}
+.dactions .btn[hidden] {
+  display: none;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.badge[hidden] {
+  display: none;
+}
+.card label.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 15px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.switch input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+table.users td.r {
+  text-align: right;
+  white-space: nowrap;
 }
 .dcount,
 .ext {

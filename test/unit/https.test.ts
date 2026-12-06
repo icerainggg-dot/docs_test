@@ -49,7 +49,7 @@ test('HTTPS: 인증서로 서비스하고, 보안 머리글·Secure 쿠키·wss�
     assert.equal(me.headers['x-content-type-options'], 'nosniff');
     assert.match(String(me.headers['content-security-policy'] ?? ''), /frame-ancestors 'none'/);
 
-    const signup = await request(t.port, cert, '/api/auth/signup', 'POST', JSON.stringify({ username: 'kim', name: '김', password: 'password1234' }));
+    const signup = await request(t.port, cert, '/api/auth/signup', 'POST', JSON.stringify({ username: '20240051', name: '김', password: 'password1234' }));
     assert.equal(signup.status, 201);
     const cookie = String(signup.headers['set-cookie']?.[0] ?? '');
     assert.match(cookie, /; Secure/i, 'HTTPS 에서는 쿠키를 Secure 로');
@@ -94,7 +94,7 @@ test('HTTP 로 서비스할 때는 HSTS 를 보내지 않고 쿠키도 Secure �
     const s = await fetch(`${t.origin}/api/auth/signup`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: t.origin },
-      body: JSON.stringify({ username: 'lee', name: '이', password: 'password1234' }),
+      body: JSON.stringify({ username: '20240052', name: '이', password: 'password1234' }),
     });
     assert.doesNotMatch(s.headers.get('set-cookie') ?? '', /Secure/i);
   } finally {

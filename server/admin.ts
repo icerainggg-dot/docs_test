@@ -7,12 +7,16 @@ import type { UserStore, UserPatch, User } from './users.ts';
 import type { OrgStore, Department } from './org.ts';
 import type { FolderStore } from './folders.ts';
 import type { Store } from './store.ts';
+import type { SettingsStore } from './settings.ts';
 
 export interface AdminDeps {
   users: UserStore;
   org: OrgStore;
   folders: FolderStore;
   store: Store;
+  settings: SettingsStore;
+  /** 스스로 가입할 수 있는지 (환경변수 SIGNUP) */
+  signup: boolean;
   /** 권한에 영향을 주는 변경 뒤에 열린 연결을 다시 검사한다 */
   recheck: () => Promise<void>;
 }
@@ -26,11 +30,12 @@ const adminView = (u: User): object => ({
   role: u.role,
   active: u.active,
   source: u.source,
+  pending: u.pending,
   externalId: u.externalId ?? null,
   createdAt: u.createdAt,
 });
 
-export function adminRouter({ users, org, folders, store, recheck }: AdminDeps): express.Router {
+export function adminRouter({ users, org, folders, store, settings, signup, recheck }: AdminDeps): express.Router {
   const r = express.Router();
   r.use(express.json({ limit: '5mb' }));
   r.use((req: Request, res: Response, next: NextFunction) => {
@@ -59,7 +64,7 @@ export function adminRouter({ users, org, folders, store, recheck }: AdminDeps):
   async function keepAnAdmin(target: string, patch: UserPatch): Promise<void> {
     const losing = patch.role === 'user' || patch.active === false;
     if (!losing) return;
-    const admins = (await users.list()).filter((u) => u.role === 'admin' && u.active && u.id !== target);
+    const admins = (await users.list()).filter((u) => u.role === 'admin' && u.active && !u.pending && u.id !== target);
     if (!admins.length) throw new UserError('관리자가 한 명은 있어야 합니다.');
   }
 
@@ -96,6 +101,34 @@ export function adminRouter({ users, org, folders, store, recheck }: AdminDeps):
     const u = await users.update(target.id, patch);
     await recheck();
     res.json(adminView(u));
+  }));
+
+  // ── 가입 신청 승인·거절 ──
+  r.post('/users/:id/approve', route(async (req, res) => {
+    const target = await users.get(String(req.params.id));
+    if (!target) throw new UserError('사람을 찾을 수 없습니다.', 404);
+    if (!target.pending) throw new UserError('승인을 기다리는 가입 신청이 아닙니다.', 409);
+    res.json(adminView(await users.update(target.id, { pending: false })));
+  }));
+
+  // 거절하면 신청한 계정을 지운다 (같은 사번으로 다시 신청할 수 있다). 승인된 계정은 여기서 지울 수 없다.
+  r.delete('/users/:id', route(async (req, res) => {
+    const target = await users.get(String(req.params.id));
+    if (!target) throw new UserError('사람을 찾을 수 없습니다.', 404);
+    if (!target.pending) throw new UserError('승인을 기다리는 가입 신청만 거절할 수 있습니다. 쓰던 계정은 사용 중지하세요.', 409);
+    await users.remove(target.id);
+    res.status(204).end();
+  }));
+
+  // ── 설정 ──
+  r.get('/settings', route(async (req, res) => {
+    res.json({ ...(await settings.get()), signupOpen: signup });
+  }));
+
+  r.patch('/settings', route(async (req, res) => {
+    const b = body(req);
+    if (b.signupApproval !== undefined && typeof b.signupApproval !== 'boolean') throw new UserError('signupApproval 은 true 나 false 여야 합니다.');
+    res.json({ ...(await settings.update({ signupApproval: b.signupApproval as boolean | undefined })), signupOpen: signup });
   }));
 
   // ── 조직도 ──
