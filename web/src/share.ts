@@ -24,17 +24,24 @@ export function openGrantDialog(o: GrantOptions): void {
   const status = h('p', { class: 'status', role: 'status' });
   const list = h('ul', { class: 'members' });
   const results = h('ul', { class: 'results' });
-  const search = h('input', { type: 'search', placeholder: '이름·아이디·부서로 찾기', 'aria-label': '사람이나 부서 찾기', autocomplete: 'off' });
+  const search = h('input', {
+    type: 'search',
+    placeholder: '이름·아이디·부서로 찾기 (여러 아이디는 , 로 구분)',
+    'aria-label': '사람이나 부서 찾기',
+    autocomplete: 'off',
+  });
   const newRole = h('select', { 'aria-label': '줄 권한' }, h('option', { value: 'edit' }, '편집'), h('option', { value: 'view' }, '보기'));
 
   const plain = (g: GrantView): Grant => ({ type: g.type, id: g.id, role: g.role });
-  const save = async (next: Grant[]): Promise<void> => {
+  const save = async (next: Grant[], done = '저장했습니다.'): Promise<boolean> => {
     try {
       grants = await o.save(next);
       render();
-      status.textContent = '저장했습니다.';
+      status.textContent = done;
+      return true;
     } catch (e) {
       status.textContent = errorMessage(e);
+      return false;
     }
   };
 
@@ -63,9 +70,55 @@ export function openGrantDialog(o: GrantOptions): void {
   }
 
   const add = (g: Grant): void => void save([...grants.filter((x) => !(x.type === g.type && x.id === g.id)).map(plain), g]);
+  const has = (type: string, id: string): boolean => (type === 'user' && id === o.ownerId) || grants.some((g) => g.type === type && g.id === id);
+
+  // ── 아이디 여러 개 한꺼번에: "ID1, ID2, ID3" ──
+  /** 쉼표가 있거나, 빈칸으로 나눈 아이디(숫자)가 둘 이상이면 여러 아이디로 본다. */
+  const idList = (q: string): string[] | null => {
+    const parts = q.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
+    return q.includes(',') || (parts.length > 1 && parts.every((x) => /^\d+$/.test(x))) ? parts : null;
+  };
+  /** 지금 찾은 사람 중 새로 추가할 사람 */
+  let bulk: Person[] = [];
+  const addBulk = async (): Promise<void> => {
+    if (!bulk.length) return;
+    const role = newRole.value as GrantRole;
+    const ids = new Set(bulk.map((p) => p.id));
+    const next = [...grants.filter((x) => !(x.type === 'user' && ids.has(x.id))).map(plain), ...bulk.map((p) => ({ type: 'user' as const, id: p.id, role }))];
+    if (await save(next, `${bulk.length}명에게 ${ROLE_LABEL[role]} 권한을 주었습니다.`)) {
+      search.value = '';
+      results.replaceChildren();
+      bulk = [];
+    }
+  };
+  async function showBulk(ids: string[]): Promise<void> {
+    const found = await api.lookup(ids);
+    bulk = found.users.filter((p) => !has('user', p.id));
+    const allBtn = h('button', { class: 'btn small primary', type: 'button', disabled: !bulk.length, onclick: () => void addBulk() }, `${bulk.length}명 모두 추가`);
+    results.replaceChildren(
+      h('li', { class: 'bulk-head' }, h('span', { class: 'who' }, h('b', {}, `아이디 ${ids.length}개`), ` — 찾음 ${found.users.length} · 새로 추가 ${bulk.length}`), allBtn),
+      ...found.users.map((p) =>
+        row(
+          who(p.name, [p.username, p.dept, p.title].filter(Boolean).join(' · '), false),
+          p.id === o.ownerId ? o.ownerLabel : has('user', p.id) ? '이미 있음' : '추가할 사람',
+        ),
+      ),
+      ...(found.missing.length ? [h('li', { class: 'empty missing' }, `찾지 못한 아이디: ${found.missing.join(', ')}`)] : []),
+    );
+  }
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && idList(search.value.trim())) {
+      e.preventDefault();
+      clearTimeout(timer);
+      // 입력을 마치자마자 Enter 를 눌러도 지금 입력한 아이디로 추가한다.
+      void showBulk(idList(search.value.trim())!).then(addBulk, (err: unknown) => (status.textContent = errorMessage(err)));
+    }
+  });
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   search.addEventListener('input', () => {
     clearTimeout(timer);
+    bulk = [];
     timer = setTimeout(async () => {
       const q = search.value.trim();
       if (!q) {
@@ -73,8 +126,9 @@ export function openGrantDialog(o: GrantOptions): void {
         return;
       }
       try {
+        const ids = idList(q);
+        if (ids) return await showBulk(ids);
         const found = await api.people(q);
-        const has = (type: string, id: string): boolean => (type === 'user' && id === o.ownerId) || grants.some((g) => g.type === type && g.id === id);
         results.replaceChildren(
           ...found.depts.map((d) =>
             row(
@@ -119,7 +173,10 @@ export function openShareDialog(meta: DocMeta, onChange: (m: DocMeta) => void): 
   const where = meta.path.length ? ` "${meta.path.map((p) => p.name).join(' > ')}" 폴더에 권한이 있는 사람도 이 문서를 열 수 있습니다.` : '';
   openGrantDialog({
     title: `"${meta.title}" 권한`,
-    hint: (owner ? '편집 권한은 고칠 수 있고, 보기 권한은 읽고 내려받기만 할 수 있습니다.' : '권한은 문서를 올린 사람만 바꿀 수 있습니다.') + where,
+    hint:
+      (owner
+        ? '편집 권한은 고칠 수 있고, 보기 권한은 읽고 내려받기만 할 수 있습니다. 아이디를 쉼표로 이어 쓰면(예: 20240001, 20240002) 여러 사람을 한꺼번에 추가합니다.'
+        : '권한은 문서를 올린 사람만 바꿀 수 있습니다.') + where,
     ownerLabel: '올린 사람',
     owner: meta.ownerUser,
     ownerId: meta.owner,

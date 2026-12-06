@@ -152,6 +152,24 @@ export async function createServer({
     return m;
   }
 
+  // 사람마다 마지막으로 고친 시각. 고칠 때마다 여기에 적고, 저장할 때 문서 정보에 함께 기록한다.
+  const recentEdits = new Map<string, Map<string, string>>();
+  function noteEdit(docId: string, userId: string): void {
+    let m = recentEdits.get(docId);
+    if (!m) recentEdits.set(docId, (m = new Map()));
+    m.set(userId, new Date().toISOString());
+  }
+  function takeEdits(docId: string): Record<string, string> {
+    const m = recentEdits.get(docId);
+    recentEdits.delete(docId);
+    return m ? Object.fromEntries(m) : {};
+  }
+  /** 기록된 것과 아직 기록하지 않은 것을 합친 마지막 수정 시각 */
+  const lastEditsOf = (meta: DocMeta): Record<string, string> => ({ ...meta.lastEdits, ...Object.fromEntries(recentEdits.get(meta.id) ?? []) });
+
+  /** 편집 권한이 있어도 「수정완료」를 누른 사람은 취소 전까지 보기 전용으로 연다. */
+  const readOnlyFor = (meta: DocMeta, role: Role, userId: string): boolean => role === 'view' || (role === 'edit' && !!meta.done?.[userId]);
+
   // Y 상태와 저장본을 기록한다. 문서가 열려 있으면 살아 있는 Y 문서를 쓴다.
   async function persist(id: string, ydoc: Y.Doc): Promise<Uint8Array | null> {
     const meta = await store.meta(id);
@@ -179,7 +197,7 @@ export async function createServer({
       save.error = errorMessage(e);
       log.error(`[저장 실패] ${id}:`, e);
     }
-    const updated = await store.updateMeta(id, { updatedAt: save.at, save });
+    const updated = await store.updateMeta(id, { updatedAt: save.at, save, lastEdits: { ...meta.lastEdits, ...takeEdits(id) } });
     if (bytes && webdav && updated) {
       try {
         save.webdav = await webdav.put(updated, bytes);
@@ -203,7 +221,7 @@ export async function createServer({
         const ctx = conn.context as ConnContext | undefined;
         const role = meta && ctx ? await access.docRole(meta, await access.who(ctx.userId)) : null;
         if (!role) conn.close({ code: 4403, reason: 'Forbidden' });
-        else if ((role === 'view') !== ctx!.readOnly) conn.close({ code: 4409, reason: 'RoleChanged' });
+        else if (readOnlyFor(meta!, role, ctx!.userId) !== ctx!.readOnly) conn.close({ code: 4409, reason: 'RoleChanged' });
       }
     }
   }
@@ -267,12 +285,17 @@ export async function createServer({
     return (await folders.chain(folderId)).reverse().map((f) => ({ id: f.id, name: f.name }));
   }
 
-  async function docView(meta: DocMeta, role: Role): Promise<object> {
+  async function docView(full: DocMeta, role: Role, userId: string): Promise<object> {
+    const { done, lastEdits, ...meta } = full;
+    void lastEdits;
     const owner = await users.get(meta.owner);
     const folder = await folders.get(meta.folderId);
     return {
       ...meta,
       role,
+      // 나의 「수정완료」 시각. 편집 권한을 받은 사람만 누를 수 있다(올린 사람은 아님).
+      myDone: role === 'edit' ? (done?.[userId] ?? null) : null,
+      canComplete: role === 'edit',
       ownerUser: owner ? await personView(owner) : null,
       shares: await grantsView(meta.shares),
       folder: folder ? { id: folder.id, name: folder.name } : null,
@@ -341,6 +364,20 @@ export async function createServer({
     });
   }));
 
+  // 아이디 여러 개로 한꺼번에 찾기 (공유할 때 "ID1, ID2, ID3")
+  api.get('/people/lookup', asyncRoute(async (req, res) => {
+    const ids = [...new Set(String(req.query.ids ?? '').split(/[,\s]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))].slice(0, 200);
+    const all = await users.list();
+    const found: object[] = [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      const u = all.find((x) => x.username === id && x.active && !x.pending);
+      if (u) found.push(await personView(u));
+      else missing.push(id);
+    }
+    res.json({ users: found, missing });
+  }));
+
   // ── 문서 ──
 
   // 문서 목록. ?folder=<폴더 id> 면 그 폴더만, ?folder=none 이면 폴더에 넣지 않은 것만.
@@ -352,7 +389,7 @@ export async function createServer({
       if (filter === 'none' && m.folderId && (await access.folderRole(m.folderId, who))) continue;
       if (filter && filter !== 'none' && m.folderId !== filter) continue;
       const role = await access.docRole(m, who);
-      if (role) out.push(await docView(m, role));
+      if (role) out.push(await docView(m, role, who.id));
     }
     res.json(out);
   }));
@@ -403,13 +440,62 @@ export async function createServer({
     }
     const meta = await store.create({ kind, title, filename, owner: me(req).id, folderId, base, ydocUpdate: Y.encodeStateAsUpdate(ydoc), model });
     if (model) models.set(meta.id, model);
-    res.status(201).json(await docView(meta, 'owner'));
+    res.status(201).json(await docView(meta, 'owner', me(req).id));
   }));
 
   api.get('/docs/:id', asyncRoute(async (req, res) => {
     const d = await docFor(req, res);
     if (!d) return;
-    res.json({ ...(await docView(d.meta, d.role)), versions: await store.versions(d.meta.id) });
+    res.json({ ...(await docView(d.meta, d.role, me(req).id)), versions: await store.versions(d.meta.id) });
+  }));
+
+  // 수정완료 / 완료 취소: 편집 권한을 받은 사람이 자기 몫의 편집을 마쳤다고 알린다.
+  // 완료하면 취소하기 전까지 그 사람에게는 보기 전용으로 열린다.
+  api.put('/docs/:id/done', express.json(), asyncRoute(async (req, res) => {
+    const d = await docFor(req, res, 'edit');
+    if (!d) return;
+    if (d.role !== 'edit') {
+      res.status(400).json({ error: '수정완료는 편집 권한을 받은 사람이 누릅니다. 올린 사람은 「현황」에서 확인하세요.' });
+      return;
+    }
+    const want = (req.body as { done?: unknown } | undefined)?.done === true;
+    const uid = me(req).id;
+    // 다른 사람이 방금 바꾼 것을 덮어쓰지 않도록 최신 정보를 읽어 고친다.
+    const cur = (await store.meta(d.meta.id))!;
+    const done = { ...cur.done };
+    if (want) done[uid] ??= new Date().toISOString();
+    else delete done[uid];
+    const updated = await store.updateMeta(d.meta.id, { done });
+    await recheck(); // 열어 둔 화면을 보기 전용(또는 다시 편집)으로 연다
+    res.json(await docView(updated!, d.role, uid));
+  }));
+
+  // 현황: 이 문서의 편집 권한이 있는 사람(문서·폴더·부서로 받은 사람, 올린 사람 제외)과
+  // 각자의 수정완료 여부, 최종 수정 시간
+  api.get('/docs/:id/status', asyncRoute(async (req, res) => {
+    const d = await docFor(req, res);
+    if (!d) return;
+    const meta = d.meta;
+    const edits = lastEditsOf(meta);
+    const rows: object[] = [];
+    for (const u of await users.list()) {
+      if (!u.active || u.pending || u.id === meta.owner) continue;
+      if ((await access.docRole(meta, await access.who(u))) !== 'edit') continue;
+      rows.push({
+        id: u.id,
+        username: u.username,
+        name: u.name,
+        title: u.title,
+        dept: u.deptId ? await org.pathName(u.deptId) : '',
+        done: meta.done?.[u.id] ?? null,
+        lastEdit: edits[u.id] ?? null,
+      });
+    }
+    const owner = await users.get(meta.owner);
+    res.json({
+      owner: owner ? { name: owner.name, username: owner.username, lastEdit: edits[owner.id] ?? null } : null,
+      editors: rows.sort((a, b) => (a as { name: string }).name.localeCompare((b as { name: string }).name, 'ko')),
+    });
   }));
 
   api.patch('/docs/:id', express.json(), asyncRoute(async (req, res) => {
@@ -422,7 +508,7 @@ export async function createServer({
       return;
     }
     const updated = await store.updateMeta(d.meta.id, { title });
-    res.json(await docView(updated!, d.role));
+    res.json(await docView(updated!, d.role, me(req).id));
   }));
 
   // 문서 권한: 올린 사람이 사람·부서별 편집/보기 권한 목록을 통째로 정한다.
@@ -432,7 +518,7 @@ export async function createServer({
     const shares = await access.cleanGrants((req.body as { grants?: unknown } | undefined)?.grants, [d.meta.owner]);
     const updated = await store.updateMeta(d.meta.id, { shares });
     await recheck();
-    res.json(await docView(updated!, d.role));
+    res.json(await docView(updated!, d.role, me(req).id));
   }));
 
   // 문서를 폴더에 넣거나 꺼낸다. 문서를 올린 사람이, 편집 권한이 있는 폴더로만 옮길 수 있다.
@@ -453,7 +539,7 @@ export async function createServer({
     }
     const updated = await store.updateMeta(d.meta.id, { folderId });
     await recheck();
-    res.json(await docView(updated!, d.role));
+    res.json(await docView(updated!, d.role, me(req).id));
   }));
 
   api.delete('/docs/:id', asyncRoute(async (req, res) => {
@@ -630,7 +716,7 @@ export async function createServer({
       const meta = user && Store.isId(documentName) ? await store.meta(documentName) : null;
       const role = user && meta ? await access.docRole(meta, await access.who(user)) : null;
       if (!user || !role) throw new Error('Forbidden');
-      const readOnly = role === 'view';
+      const readOnly = readOnlyFor(meta!, role, user.id);
       connectionConfig.readOnly = readOnly;
       return { userId: user.id, readOnly };
     },
@@ -652,6 +738,12 @@ export async function createServer({
         }
       }
       return document;
+    },
+
+    // 누가 언제 고쳤는지 적는다 (현황의 「최종 수정 시간」).
+    async onChange({ documentName, context }) {
+      const ctx = context as ConnContext | undefined;
+      if (ctx?.userId && !ctx.readOnly) noteEdit(documentName, ctx.userId);
     },
 
     async onStoreDocument({ documentName, document }) {

@@ -4,6 +4,8 @@ import { api, h, errorMessage } from './api.ts';
 import type { DocKind, DocMeta, FolderInfo, Role } from './api.ts';
 import { session } from './session.ts';
 import { openShareDialog, openFolderGrants } from './share.ts';
+import { statusButton, doneButton, fmtDateTime } from './status.ts';
+import { openProfileDialog } from './profile.ts';
 
 const fmtTime = (iso: string): string => new Date(iso).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
 const KIND_LABEL: Record<DocKind, string> = { hwpx: '한글', xlsx: '엑셀' };
@@ -106,7 +108,13 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
       h(
         'span',
         { class: 'doc-main' },
-        h('a', { href: `#/d/${d.id}`, class: 'doc-title' }, d.title, d.role === 'view' ? h('span', { class: 'ro' }, '보기 전용') : null),
+        h(
+          'a',
+          { href: `#/d/${d.id}`, class: 'doc-title' },
+          d.title,
+          d.role === 'view' ? h('span', { class: 'ro' }, '보기 전용') : null,
+          d.myDone ? h('span', { class: 'pill ok', title: `${fmtDateTime(d.myDone)}에 수정완료` }, '수정완료') : null,
+        ),
         h('span', { class: 'doc-sub' }, where, `${who} · ${fmtTime(d.updatedAt)}`),
       ),
       h(
@@ -115,6 +123,8 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
         mine && folders.some((f) => canWrite(f.role)) ? moveSelect(d) : null,
         h('button', { class: 'btn small', type: 'button', onclick: () => openShareDialog(d, () => void refresh()) }, mine ? '공유' : '권한'),
         h('a', { href: api.exportUrl(d.id), class: 'btn small', download: '' }, '받기'),
+        statusButton(d),
+        doneButton(d, () => void refresh()),
         mine ? h('button', { class: 'btn small danger', type: 'button', onclick: () => void remove(d) }, '지우기') : null,
       ),
     );
@@ -246,6 +256,7 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
           'span',
           { class: 'me' },
           `${user.name} (${user.username})`,
+          h('button', { class: 'btn small', type: 'button', onclick: () => openProfileDialog() }, '내 정보'),
           user.role === 'admin' ? h('a', { class: 'btn small', href: '#/admin' }, '관리') : null,
           h('button', { class: 'btn small', type: 'button', onclick: () => void logout() }, '로그아웃'),
         ),

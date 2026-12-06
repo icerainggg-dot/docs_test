@@ -91,13 +91,16 @@ export function authRouter({ users, org, settings, signup, secureCookie }: AuthO
     return Object.fromEntries(Object.entries(b).map(([k, v]) => [k, typeof v === 'string' ? v : '']));
   };
 
+  /** 화면에 보낼 내 정보: 부서 경로를 붙인다 */
+  const meView = async (u: User): Promise<object> => ({ ...u, dept: u.deptId ? await org.pathName(u.deptId) : '' });
+
   r.get('/me', async (req, res) => {
     const user = await users.userForToken(parseCookies(req.headers.cookie)[COOKIE]);
     if (!user) {
       res.status(401).json({ error: '로그인이 필요합니다.', signup });
       return;
     }
-    res.json({ user, signup });
+    res.json({ user: await meView(user), signup });
   });
 
   // 가입 화면에 필요한 것: 가입할 수 있는지, 승인이 필요한지, 고를 수 있는 부서
@@ -126,10 +129,11 @@ export function authRouter({ users, org, settings, signup, secureCookie }: AuthO
   r.post('/signup', express.json({ limit: '10kb' }), async (req, res, next) => {
     try {
       if (!signup) throw new UserError('가입이 닫혀 있습니다. 관리자에게 계정을 요청하세요.', 403);
-      const { username = '', name = '', password = '', deptId = '' } = body(req);
+      const { username = '', name = '', password = '', deptId = '', title = '' } = body(req);
       // 아이디(사번) 형식·중복을 먼저 알려 준다.
       const problem = await users.usernameProblem(username);
       if (problem) throw problem;
+      if (!name.trim()) throw new UserError('성명을 입력하세요.');
       // 부서는 관리자가 등록한 부서 중에서 고른다. 첫 계정(관리자)은 부서가 아직 없을 수 있다.
       const first = (await users.count()) === 0;
       const dept = deptId ? await org.get(deptId) : null;
@@ -138,13 +142,13 @@ export function authRouter({ users, org, settings, signup, secureCookie }: AuthO
         throw new UserError((await org.list()).length ? '부서를 고르세요.' : '관리자가 아직 부서를 등록하지 않아 가입할 수 없습니다. 관리자에게 문의하세요.');
       }
       const { signupApproval } = await settings.get();
-      const user = await users.create(username, name, password, { deptId: dept?.id ?? null, pending: signupApproval });
+      const user = await users.create(username, name, password, { deptId: dept?.id ?? null, title, pending: signupApproval });
       if (user.pending) {
         res.status(202).json({ pending: true, message: '가입 신청을 받았습니다. 관리자가 승인하면 로그인할 수 있습니다.' });
         return;
       }
       setCookie(res, await users.startSession(user.id));
-      res.status(201).json({ user });
+      res.status(201).json({ user: await meView(user) });
     } catch (e) {
       next(e);
     }
@@ -163,7 +167,49 @@ export function authRouter({ users, org, settings, signup, secureCookie }: AuthO
       throttle.clear(key);
       if ('pending' in checked) throw new UserError('가입 승인을 기다리고 있습니다. 관리자가 승인하면 로그인할 수 있습니다.', 403);
       setCookie(res, await users.startSession(checked.user.id));
-      res.json({ user: checked.user });
+      res.json({ user: await meView(checked.user) });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // ── 내 정보: 본인이 직위와 암호를 바꾼다 ──
+  const current = async (req: Request, res: Response): Promise<User | null> => {
+    const user = await users.userForToken(parseCookies(req.headers.cookie)[COOKIE]);
+    if (!user) res.status(401).json({ error: '로그인이 필요합니다.' });
+    return user;
+  };
+
+  r.patch('/profile', express.json({ limit: '10kb' }), async (req, res, next) => {
+    try {
+      const user = await current(req, res);
+      if (!user) return;
+      const { title } = (req.body ?? {}) as { title?: unknown };
+      if (typeof title !== 'string') throw new UserError('직위를 입력하세요.');
+      res.json({ user: await meView(await users.update(user.id, { title })) });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // 지금 암호를 확인한 뒤 바꾼다. 다른 곳의 로그인은 모두 끊기고 이 브라우저는 새로 로그인된다.
+  r.post('/password', express.json({ limit: '10kb' }), async (req, res, next) => {
+    try {
+      const user = await current(req, res);
+      if (!user) return;
+      if (user.source !== 'local') throw new UserError('SSO 로 로그인하는 계정은 이곳에서 암호를 바꿀 수 없습니다.');
+      const { current: now = '', next: fresh = '' } = body(req);
+      const key = `pw|${user.id}`;
+      if (!throttle.check(key)) throw new UserError('암호 확인을 너무 많이 틀렸습니다. 15분 뒤에 다시 하세요.', 429);
+      if (!(await users.verify(user.username, now))) {
+        throttle.fail(key);
+        throw new UserError('지금 암호가 맞지 않습니다.', 400);
+      }
+      throttle.clear(key);
+      if (now === fresh) throw new UserError('새 암호가 지금 암호와 같습니다.');
+      await users.update(user.id, { password: fresh });
+      setCookie(res, await users.startSession(user.id));
+      res.json({ ok: true });
     } catch (e) {
       next(e);
     }

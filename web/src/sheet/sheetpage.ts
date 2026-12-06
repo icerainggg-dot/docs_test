@@ -6,7 +6,8 @@ import { session, colorFor } from '../session.ts';
 import type { WorkbookModel } from '../../../src/shared/xlsx/types.ts';
 import { SheetEditor } from './sheet-editor.ts';
 import { SheetGrid } from './grid.ts';
-import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge } from '../shell.ts';
+import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, progressButtons } from '../shell.ts';
+import { readOnlyOf } from '../status.ts';
 
 declare global {
   interface Window {
@@ -46,7 +47,7 @@ export async function showSheet(root: HTMLElement, meta: DocInfo): Promise<() =>
 
   const me = session.user!;
   const ed = new SheetEditor({ model, ydoc: collab.ydoc, awareness, user: { name: me.name, color: colorFor(me.id) } });
-  ed.readOnly = meta.role === 'view';
+  ed.readOnly = readOnlyOf(meta);
   cleanups.push(() => ed.destroy());
   window.__sheet = ed;
 
@@ -73,6 +74,7 @@ export async function showSheet(root: HTMLElement, meta: DocInfo): Promise<() =>
     status.conn,
     status.save,
     shareButton(meta),
+    ...progressButtons(meta),
     h('a', { class: 'btn primary small', href: api.exportUrl(id), download: '' }, 'XLSX 받기'),
   );
 

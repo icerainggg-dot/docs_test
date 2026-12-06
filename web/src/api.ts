@@ -15,6 +15,8 @@ export interface Person {
 export interface Me extends Person {
   role: 'admin' | 'user';
   deptId: string | null;
+  /** 이 서버 계정 / SSO 계정 (SSO 는 여기서 암호를 바꾸지 않는다) */
+  source?: 'local' | 'sso';
 }
 
 export type GrantRole = 'edit' | 'view';
@@ -91,6 +93,23 @@ export interface DocMeta {
   folder: { id: string; name: string } | null;
   /** 폴더 경로 (맨 위부터) */
   path: { id: string; name: string }[];
+  /** 내가 「수정완료」를 누른 시각 (편집 권한을 받은 사람만) */
+  myDone: string | null;
+  /** 「수정완료」를 누를 수 있는지 (편집 권한을 받은 사람) */
+  canComplete: boolean;
+}
+
+/** 현황: 편집 권한을 받은 사람 한 명 */
+export interface EditorStatus {
+  id: string;
+  username: string;
+  name: string;
+  title: string;
+  dept: string;
+  /** 수정완료를 누른 시각 */
+  done: string | null;
+  /** 마지막으로 고친 시각 */
+  lastEdit: string | null;
 }
 
 /** 업무 폴더 */
@@ -153,9 +172,17 @@ export const api = {
   checkUsername: (u: string): Promise<{ ok: boolean; error?: string }> =>
     fetch(`/api/auth/check-username?u=${encodeURIComponent(u)}`).then((r) => json<{ ok: boolean; error?: string }>(r)),
   /** 가입. 관리자 승인이 필요하면 { pending: true } */
-  signup: (username: string, name: string, password: string, deptId: string): Promise<{ user?: Me; pending?: boolean; message?: string }> =>
-    send('/api/auth/signup', 'POST', { username, name, password, deptId }).then((r) => json<{ user?: Me; pending?: boolean; message?: string }>(r)),
+  signup: (username: string, name: string, password: string, deptId: string, title = ''): Promise<{ user?: Me; pending?: boolean; message?: string }> =>
+    send('/api/auth/signup', 'POST', { username, name, password, deptId, title }).then((r) => json<{ user?: Me; pending?: boolean; message?: string }>(r)),
   logout: (): Promise<Response> => send('/api/auth/logout', 'POST'),
+  /** 내 직위 바꾸기 */
+  updateProfile: (title: string): Promise<{ user: Me }> => send('/api/auth/profile', 'PATCH', { title }).then((r) => json<{ user: Me }>(r)),
+  /** 내 암호 바꾸기 (지금 암호 확인) */
+  changePassword: (current: string, next: string): Promise<{ ok: boolean }> =>
+    send('/api/auth/password', 'POST', { current, next }).then((r) => json<{ ok: boolean }>(r)),
+  /** 아이디 여러 개로 한꺼번에 찾기 */
+  lookup: (ids: string[]): Promise<{ users: Person[]; missing: string[] }> =>
+    fetch(`/api/people/lookup?ids=${encodeURIComponent(ids.join(','))}`).then((r) => json(r)),
   /** 권한 줄 사람·부서 찾기 */
   people: (q: string): Promise<{ users: Person[]; depts: { id: string; name: string; path: string }[] }> =>
     fetch(`/api/people?q=${encodeURIComponent(q)}`).then((r) => json(r)),
@@ -172,6 +199,11 @@ export const api = {
     }).then((r) => json<DocMeta>(r)),
   rename: (id: string, title: string): Promise<DocMeta> => send(`/api/docs/${id}`, 'PATCH', { title }).then((r) => json<DocMeta>(r)),
   setShares: (id: string, grants: Grant[]): Promise<DocMeta> => send(`/api/docs/${id}/shares`, 'PUT', { grants }).then((r) => json<DocMeta>(r)),
+  /** 수정완료 / 완료 취소 */
+  setDone: (id: string, done: boolean): Promise<DocMeta> => send(`/api/docs/${id}/done`, 'PUT', { done }).then((r) => json<DocMeta>(r)),
+  /** 현황: 편집 권한을 받은 사람과 수정완료 여부, 최종 수정 시간 */
+  docStatus: (id: string): Promise<{ owner: { name: string; username: string; lastEdit: string | null } | null; editors: EditorStatus[] }> =>
+    fetch(`/api/docs/${id}/status`).then((r) => json(r)),
   remove: (id: string): Promise<null> => send(`/api/docs/${id}`, 'DELETE').then((r) => json<null>(r)),
   moveToFolder: (id: string, folderId: string | null): Promise<DocMeta> =>
     send(`/api/docs/${id}/folder`, 'PUT', { folderId }).then((r) => json<DocMeta>(r)),

@@ -5,6 +5,7 @@ import { HocuspocusProvider } from '@hocuspocus/provider';
 import { api, h, errorMessage } from './api.ts';
 import type { DocMeta } from './api.ts';
 import { openShareDialog } from './share.ts';
+import { statusButton, doneButton } from './status.ts';
 
 const fmtClock = (iso: string): string =>
   new Date(iso).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -101,7 +102,15 @@ export function shareButton(meta: DocMeta): HTMLButtonElement {
 
 /** 보기 권한일 때 도구 모음에 붙이는 표시 */
 export function readOnlyBadge(meta: DocMeta): HTMLElement | null {
+  if (meta.myDone) return h('span', { class: 'ro', title: '수정완료를 눌렀습니다. 「수정완료 취소」를 누르면 다시 고칠 수 있습니다.' }, '수정완료 · 보기 전용');
   return meta.role === 'view' ? h('span', { class: 'ro', title: '보기 권한으로 열었습니다. 고칠 수 없습니다.' }, '보기 전용') : null;
+}
+
+/** 편집 화면 도구 모음 오른쪽: 현황, (편집 권한을 받은 사람이면) 수정완료 / 완료 취소 */
+export function progressButtons(meta: DocMeta): HTMLElement[] {
+  // 수정완료를 바꾸면 서버가 새 권한(보기 전용/편집)으로 다시 열게 한다. 연결이 늦게 닫혀도 바로 다시 연다.
+  const done = doneButton(meta, () => location.reload());
+  return [statusButton(meta), ...(done ? [done] : [])];
 }
 
 export interface PeerView {

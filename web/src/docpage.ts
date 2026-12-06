@@ -9,7 +9,8 @@ import { isBodyKey as isBody } from '../../src/shared/model.ts';
 import { View } from './editor/view.ts';
 import { fontControls } from './fontbar.ts';
 import { bindInput } from './editor/input.ts';
-import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog } from './shell.ts';
+import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog, progressButtons } from './shell.ts';
+import { readOnlyOf } from './status.ts';
 
 declare global {
   interface Window {
@@ -60,7 +61,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     return cleanup;
   }
   const ed = editor;
-  ed.readOnly = meta.role === 'view';
+  ed.readOnly = readOnlyOf(meta);
   cleanups.push(() => ed.destroy());
   window.__editor = ed;
 
@@ -226,6 +227,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     status.conn,
     status.save,
     shareButton(meta),
+    ...progressButtons(meta),
     h('a', { class: 'btn primary small', href: api.exportUrl(id), download: '' }, 'HWPX 받기'),
   );
 

@@ -41,6 +41,10 @@ export interface DocMeta {
   createdAt: string;
   updatedAt: string;
   save: SaveStatus | null;
+  /** 편집 권한을 받은 사람이 「수정완료」를 누른 시각 (사람 id → 시각). 완료한 사람은 취소 전까지 고칠 수 없다. */
+  done?: Record<string, string>;
+  /** 사람마다 마지막으로 고친 시각 (사람 id → 시각) */
+  lastEdits?: Record<string, string>;
 }
 
 export interface StoreOptions {

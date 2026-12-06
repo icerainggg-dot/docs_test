@@ -19,10 +19,12 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
   const username = h('input', { type: 'text', id: 'login-username', autocomplete: 'username', required: true, maxlength: '32', autocapitalize: 'off', 'aria-describedby': 'login-username-msg' });
   const usernameMsg = h('p', { class: 'field-msg', id: 'login-username-msg', 'aria-live': 'polite' });
   const name = h('input', { type: 'text', id: 'login-name', autocomplete: 'name', maxlength: '40' });
+  const jobTitle = h('input', { type: 'text', id: 'login-title', maxlength: '40', placeholder: '예: 주무관 (나중에 「내 정보」에서 바꿀 수 있습니다)' });
   const dept = h('select', { id: 'login-dept' });
   const deptMsg = h('p', { class: 'field-msg' });
   const password = h('input', { type: 'password', id: 'login-password', autocomplete: 'current-password', required: true, minlength: '8' });
-  const nameRow = h('div', { class: 'field', hidden: true }, h('label', { for: 'login-name' }, '이름 (다른 사람에게 보입니다)'), name);
+  const nameRow = h('div', { class: 'field', hidden: true }, h('label', { for: 'login-name' }, '성명 (다른 사람에게 보입니다)'), name);
+  const titleRow = h('div', { class: 'field', hidden: true }, h('label', { for: 'login-title' }, '직위 (선택)'), jobTitle);
   const deptRow = h('div', { class: 'field', hidden: true }, h('label', { for: 'login-dept' }, '부서'), dept, deptMsg);
   const approvalNote = h('p', { class: 'hint notice', hidden: true }, '가입 신청 후 관리자가 승인하면 로그인할 수 있습니다.');
   const submit = h('button', { class: 'btn primary', type: 'submit' }, '로그인');
@@ -88,6 +90,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     submit.textContent = su ? '가입하고 시작' : '로그인';
     submit.disabled = false;
     nameRow.hidden = !su;
+    titleRow.hidden = !su;
     deptRow.hidden = !su;
     approvalNote.hidden = true;
     name.required = su;
@@ -118,6 +121,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     h('div', { class: 'field' }, h('label', { for: 'login-username' }, '아이디'), username, usernameMsg),
     nameRow,
     deptRow,
+    titleRow,
     h('div', { class: 'field' }, h('label', { for: 'login-password' }, '암호 (8자 이상)'), password),
     approvalNote,
     submit,
@@ -128,6 +132,11 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     status.textContent = '';
+    if (mode === 'signup' && !name.value.trim()) {
+      status.textContent = '성명을 입력하세요.';
+      name.focus();
+      return;
+    }
     if (mode === 'signup' && !EMPLOYEE_NO.test(username.value.trim())) {
       setMsg(usernameMsg, '사번은 숫자 8~10자리입니다.', 'err');
       username.focus();
@@ -136,7 +145,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     submit.disabled = true;
     try {
       if (mode === 'signup') {
-        const r = await api.signup(username.value, name.value, password.value, dept.value);
+        const r = await api.signup(username.value, name.value, password.value, dept.value, jobTitle.value);
         if (r.pending || !r.user) {
           // 승인을 기다린다: 로그인 화면으로 돌아가 안내한다.
           const id = username.value;

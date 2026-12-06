@@ -166,7 +166,7 @@ export class UserStore {
 
   private static cleanName(name: string): string {
     const n = String(name ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 40);
-    if (!n) throw new UserError('이름을 입력하세요.');
+    if (!n) throw new UserError('성명을 입력하세요.');
     return n;
   }
 

@@ -1411,3 +1411,96 @@ dialog.form-dialog .actions {
   text-align: center;
   word-break: keep-all;
 }
+
+/* ── 수정완료·현황 ── */
+.pill {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pill.ok {
+  border-color: #2b8a3e;
+  background: color-mix(in srgb, #2b8a3e 12%, transparent);
+  color: #2b8a3e;
+}
+@media (prefers-color-scheme: dark) {
+  .pill.ok {
+    border-color: #69db7c;
+    color: #69db7c;
+  }
+}
+td .pill {
+  margin-left: 0;
+}
+.btn.done-btn {
+  border-color: #2b8a3e;
+  color: #2b8a3e;
+}
+dialog.status-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+.status-dialog .actions {
+  gap: 6px;
+}
+.status-dialog .actions form {
+  display: contents;
+}
+table.users th.c,
+table.users td.c {
+  text-align: center;
+}
+table.users tr.is-done td:first-child b {
+  color: #2b8a3e;
+}
+.status-table td .sub {
+  font-size: 12px;
+}
+.results li.bulk-head {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.results li.missing {
+  color: var(--danger);
+}
+
+/* ── 내 정보 ── */
+dialog.profile-dialog {
+  width: min(420px, calc(100vw - 32px));
+}
+.pf-info {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 8px 0 4px;
+  font-size: 14px;
+}
+.pf-info dt {
+  color: var(--muted);
+}
+.pf-info dd {
+  margin: 0;
+}
+.pf-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.pf-section h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.pf-section .btn {
+  align-self: flex-start;
+}
+.pf-section .search-row input {
+  flex: 1;
+}
