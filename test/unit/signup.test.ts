@@ -84,10 +84,10 @@ test('가입 승인: 관리자가 켜면 승인 후에 로그인할 수 있고, 
     const dept = (await json<SignupInfo>(await new Agent(t.origin).fetch('/api/auth/signup-info'))).depts[0]!.id;
 
     // 설정은 관리자만
-    assert.deepEqual(await json(await admin.fetch('/api/admin/settings')), { signupApproval: false, signupOpen: true });
+    assert.deepEqual(await json(await admin.fetch('/api/admin/settings')), { signupApproval: false, retentionDays: 0, signupOpen: true });
     assert.equal((await user.json('/api/admin/settings', 'PATCH', { signupApproval: true })).status, 403);
     assert.equal((await admin.json('/api/admin/settings', 'PATCH', { signupApproval: 'yes' })).status, 400);
-    assert.deepEqual(await json(await admin.json('/api/admin/settings', 'PATCH', { signupApproval: true })), { signupApproval: true, signupOpen: true });
+    assert.deepEqual(await json(await admin.json('/api/admin/settings', 'PATCH', { signupApproval: true })), { signupApproval: true, retentionDays: 0, signupOpen: true });
     assert.equal((await json<SignupInfo>(await new Agent(t.origin).fetch('/api/auth/signup-info'))).approval, true);
 
     // 신청: 쿠키를 주지 않고, 로그인하면 승인 대기라고 알려 준다. 틀린 암호면 그냥 틀렸다고.

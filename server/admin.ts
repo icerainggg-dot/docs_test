@@ -7,6 +7,7 @@ import type { UserStore, UserPatch, User } from './users.ts';
 import type { OrgStore, Department } from './org.ts';
 import type { FolderStore } from './folders.ts';
 import type { Store } from './store.ts';
+import { MAX_RETENTION_DAYS } from './settings.ts';
 import type { SettingsStore } from './settings.ts';
 
 export interface AdminDeps {
@@ -17,6 +18,8 @@ export interface AdminDeps {
   settings: SettingsStore;
   /** 스스로 가입할 수 있는지 (환경변수 SIGNUP) */
   signup: boolean;
+  /** 보관 기간이 지난 임시 문서를 지운다 */
+  purgeExpired: () => Promise<unknown>;
   /** 권한에 영향을 주는 변경 뒤에 열린 연결을 다시 검사한다 */
   recheck: () => Promise<void>;
 }
@@ -35,7 +38,7 @@ const adminView = (u: User): object => ({
   createdAt: u.createdAt,
 });
 
-export function adminRouter({ users, org, folders, store, settings, signup, recheck }: AdminDeps): express.Router {
+export function adminRouter({ users, org, folders, store, settings, signup, purgeExpired, recheck }: AdminDeps): express.Router {
   const r = express.Router();
   r.use(express.json({ limit: '5mb' }));
   r.use((req: Request, res: Response, next: NextFunction) => {
@@ -128,7 +131,13 @@ export function adminRouter({ users, org, folders, store, settings, signup, rech
   r.patch('/settings', route(async (req, res) => {
     const b = body(req);
     if (b.signupApproval !== undefined && typeof b.signupApproval !== 'boolean') throw new UserError('signupApproval 은 true 나 false 여야 합니다.');
-    res.json({ ...(await settings.update({ signupApproval: b.signupApproval as boolean | undefined })), signupOpen: signup });
+    const days = b.retentionDays;
+    if (days !== undefined && !(typeof days === 'number' && Number.isInteger(days) && days >= 0 && days <= MAX_RETENTION_DAYS)) {
+      throw new UserError(`보관 기간은 0(자동 삭제 안 함)부터 ${MAX_RETENTION_DAYS}일 사이의 정수로 입력하세요.`);
+    }
+    const s = await settings.update({ signupApproval: b.signupApproval as boolean | undefined, retentionDays: days as number | undefined });
+    if (days !== undefined) await purgeExpired(); // 기간을 줄였으면 지난 문서를 바로 지운다
+    res.json({ ...s, signupOpen: signup });
   }));
 
   // ── 조직도 ──

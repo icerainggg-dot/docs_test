@@ -8,6 +8,9 @@ import { statusButton, doneButton, fmtDateTime } from './status.ts';
 import { openProfileDialog } from './profile.ts';
 
 const fmtTime = (iso: string): string => new Date(iso).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
+const fmtDay = (iso: string): string => new Date(iso).toLocaleDateString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' });
+/** 사흘 안에 지워질 문서 */
+const expiringSoon = (iso: string): boolean => Date.parse(iso) - Date.now() < 3 * 86400_000;
 const KIND_LABEL: Record<DocKind, string> = { hwpx: '한글', xlsx: '엑셀' };
 const ROLE_NOTE: Record<Role, string> = { owner: '', edit: '', view: '보기' };
 const canWrite = (r: Role): boolean => r === 'owner' || r === 'edit';
@@ -43,6 +46,18 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
   const heading = h('div', { class: 'folder-head' });
   const actions = h('div', { class: 'card actions' });
   let folders: FolderInfo[] = [];
+  /** 계속 저장하지 않는 문서의 보관 기간 (0 = 자동 삭제 안 함) */
+  let retentionDays = 0;
+  const keepNew = h('input', { type: 'checkbox', id: 'keep-new' });
+  const keepHint = h('span', { class: 'keep-hint' });
+  const renderKeepHint = (): void => {
+    keepHint.textContent = keepNew.checked
+      ? '기간 없이 보관합니다.'
+      : retentionDays
+        ? `고르지 않으면 마지막 수정 뒤 ${retentionDays}일이 지나면 자동으로 지워집니다.`
+        : '지금은 자동 삭제가 꺼져 있어 고르지 않아도 지워지지 않습니다.';
+  };
+  keepNew.addEventListener('change', renderKeepHint);
   const current = (): FolderInfo | undefined => (view && view !== 'none' ? folders.find((f) => f.id === view) : undefined);
 
   const open = (meta: DocMeta): void => {
@@ -52,7 +67,7 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
   async function create(file: File | null, kind: DocKind): Promise<void> {
     status.textContent = file ? `"${file.name}" 올리는 중…` : '새 문서 만드는 중…';
     try {
-      open(await api.create(file, kind, current()?.id ?? null));
+      open(await api.create(file, kind, current()?.id ?? null, keepNew.checked));
     } catch (e) {
       status.textContent = errorMessage(e);
     }
@@ -115,7 +130,13 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
           d.role === 'view' ? h('span', { class: 'ro' }, '보기 전용') : null,
           d.myDone ? h('span', { class: 'pill ok', title: `${fmtDateTime(d.myDone)}에 수정완료` }, '수정완료') : null,
         ),
-        h('span', { class: 'doc-sub' }, where, `${who} · ${fmtTime(d.updatedAt)}`),
+        h(
+          'span',
+          { class: 'doc-sub' },
+          where,
+          `${who} · ${fmtTime(d.updatedAt)}`,
+          d.expiresAt ? h('span', { class: expiringSoon(d.expiresAt) ? 'expire soon' : 'expire', title: '계속 저장을 고르지 않은 문서는 마지막 수정 뒤 보관 기간이 지나면 지워집니다. 고치면 기간이 다시 시작됩니다.' }, ` · ${fmtDay(d.expiresAt)} 자동 삭제 예정`) : null,
+        ),
       ),
       h(
         'span',
@@ -123,11 +144,31 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
         mine && folders.some((f) => canWrite(f.role)) ? moveSelect(d) : null,
         h('button', { class: 'btn small', type: 'button', onclick: () => openShareDialog(d, () => void refresh()) }, mine ? '공유' : '권한'),
         h('a', { href: api.exportUrl(d.id), class: 'btn small', download: '' }, '받기'),
+        mine ? keepToggle(d) : null,
         statusButton(d),
         doneButton(d, () => void refresh()),
         mine ? h('button', { class: 'btn small danger', type: 'button', onclick: () => void remove(d) }, '지우기') : null,
       ),
     );
+  }
+
+  /** 올린 사람이 문서마다 계속 저장을 켜고 끈다. */
+  function keepToggle(d: DocMeta): HTMLLabelElement {
+    const box = h('input', { type: 'checkbox', checked: d.keep, 'aria-label': `"${d.title}" 계속 저장` });
+    box.addEventListener('change', async () => {
+      if (!box.checked && retentionDays && !confirm(`"${d.title}"의 계속 저장을 끌까요?\n마지막 수정 뒤 ${retentionDays}일이 지나면 자동으로 지워집니다.`)) {
+        box.checked = true;
+        return;
+      }
+      try {
+        await api.setKeep(d.id, box.checked);
+        status.textContent = box.checked ? `"${d.title}"을(를) 계속 저장합니다.` : `"${d.title}"은(는) 보관 기간이 지나면 자동으로 지워집니다.`;
+      } catch (e) {
+        status.textContent = errorMessage(e);
+      }
+      await refresh();
+    });
+    return h('label', { class: 'keep-toggle', title: '고르지 않으면 보관 기간이 지나면 자동으로 지워집니다.' }, box, '계속 저장');
   }
 
   function renderNav(): void {
@@ -209,7 +250,10 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
   async function refresh(): Promise<void> {
     let docs: DocMeta[] = [];
     try {
-      [folders, docs] = await Promise.all([api.folders(), api.list(view)]);
+      let cfg: { retentionDays: number };
+      [folders, docs, cfg] = await Promise.all([api.folders(), api.list(view), api.config()]);
+      retentionDays = cfg.retentionDays;
+      renderKeepHint();
     } catch (e) {
       status.textContent = errorMessage(e);
     }
@@ -236,6 +280,7 @@ export async function showHome(root: HTMLElement, view?: string): Promise<() => 
     h('button', { class: 'btn', type: 'button', onclick: () => void create(null, 'hwpx') }, '빈 한글 문서'),
     h('button', { class: 'btn', type: 'button', onclick: () => void create(null, 'xlsx') }, '빈 엑셀 문서'),
     fileInput,
+    h('span', { class: 'keep-new' }, h('label', { for: 'keep-new' }, keepNew, ' 계속 저장'), keepHint),
   );
 
   const logout = async (): Promise<void> => {

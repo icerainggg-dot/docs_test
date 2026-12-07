@@ -71,6 +71,8 @@ export interface SignupInfo {
 
 export interface AdminSettings {
   signupApproval: boolean;
+  /** 계속 저장하지 않는 문서를 마지막 수정 뒤 며칠 보관하는지 (0 = 자동 삭제 안 함) */
+  retentionDays: number;
   /** 스스로 가입할 수 있는지 (서버 환경변수 SIGNUP) */
   signupOpen: boolean;
 }
@@ -97,6 +99,10 @@ export interface DocMeta {
   myDone: string | null;
   /** 「수정완료」를 누를 수 있는지 (편집 권한을 받은 사람) */
   canComplete: boolean;
+  /** 계속 저장. 아니면 관리자가 정한 보관 기간이 지나면 자동으로 지워진다 */
+  keep: boolean;
+  /** 자동으로 지워질 시각 (계속 저장이거나 자동 삭제가 꺼져 있으면 null) */
+  expiresAt: string | null;
 }
 
 /** 현황: 편집 권한을 받은 사람 한 명 */
@@ -191,14 +197,19 @@ export const api = {
   list: (folder?: string): Promise<DocMeta[]> =>
     fetch(folder ? `/api/docs?folder=${encodeURIComponent(folder)}` : '/api/docs').then((r) => json<DocMeta[]>(r)),
   get: (id: string): Promise<DocInfo> => fetch(`/api/docs/${id}`).then((r) => json<DocInfo>(r)),
-  create: (file: File | null, kind: DocKind = 'hwpx', folderId?: string | null): Promise<DocMeta> =>
-    fetch(`/api/docs?filename=${encodeURIComponent(file?.name || '')}&kind=${kind}${folderId ? `&folder=${folderId}` : ''}`, {
+  /** keep: 계속 저장 (고르지 않으면 보관 기간이 지나면 지워진다) */
+  create: (file: File | null, kind: DocKind = 'hwpx', folderId?: string | null, keep = false): Promise<DocMeta> =>
+    fetch(`/api/docs?filename=${encodeURIComponent(file?.name || '')}&kind=${kind}${folderId ? `&folder=${folderId}` : ''}${keep ? '&keep=1' : ''}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: file || new Uint8Array(),
     }).then((r) => json<DocMeta>(r)),
   rename: (id: string, title: string): Promise<DocMeta> => send(`/api/docs/${id}`, 'PATCH', { title }).then((r) => json<DocMeta>(r)),
   setShares: (id: string, grants: Grant[]): Promise<DocMeta> => send(`/api/docs/${id}/shares`, 'PUT', { grants }).then((r) => json<DocMeta>(r)),
+  /** 계속 저장 켜기/끄기 (올린 사람) */
+  setKeep: (id: string, keep: boolean): Promise<DocMeta> => send(`/api/docs/${id}/keep`, 'PUT', { keep }).then((r) => json<DocMeta>(r)),
+  /** 화면에 필요한 서버 설정 */
+  config: (): Promise<{ retentionDays: number }> => fetch('/api/config').then((r) => json<{ retentionDays: number }>(r)),
   /** 수정완료 / 완료 취소 */
   setDone: (id: string, done: boolean): Promise<DocMeta> => send(`/api/docs/${id}/done`, 'PUT', { done }).then((r) => json<DocMeta>(r)),
   /** 현황: 편집 권한을 받은 사람과 수정완료 여부, 최종 수정 시간 */
@@ -234,7 +245,7 @@ export const api = {
     /** 가입 신청 거절 (신청한 계정을 지운다) */
     rejectUser: (id: string): Promise<null> => send(`/api/admin/users/${id}`, 'DELETE').then((r) => json<null>(r)),
     settings: (): Promise<AdminSettings> => fetch('/api/admin/settings').then((r) => json<AdminSettings>(r)),
-    updateSettings: (patch: { signupApproval?: boolean }): Promise<AdminSettings> =>
+    updateSettings: (patch: { signupApproval?: boolean; retentionDays?: number }): Promise<AdminSettings> =>
       send('/api/admin/settings', 'PATCH', patch).then((r) => json<AdminSettings>(r)),
     org: (): Promise<Department[]> => fetch('/api/admin/org').then((r) => json<Department[]>(r)),
     createDept: (name: string, parentId: string | null): Promise<Department> =>

@@ -95,6 +95,40 @@ export async function showAdmin(root: HTMLElement): Promise<() => void> {
     }
   });
 
+  // ── 문서 보관 기간 ──
+  const retention = h('input', { type: 'number', id: 'set-retention', min: '0', max: '3650', step: '1', class: 'days-in' });
+  const retentionState = h('p', { class: 'hint' });
+  const showRetention = (days: number): void => {
+    retention.value = String(days);
+    retentionState.textContent = days
+      ? `지금: 「계속 저장」을 고르지 않은 문서는 마지막 수정 뒤 ${days}일이 지나면 자동으로 지워집니다(한 시간마다 확인, 누가 열어 둔 문서는 닫힌 뒤에). 고치면 기간이 다시 시작됩니다.`
+      : '지금: 자동 삭제를 하지 않습니다. 0보다 큰 날 수를 넣으면 「계속 저장」을 고르지 않은 문서를 그 기간 뒤에 지웁니다.';
+  };
+  const retentionForm = h(
+    'form',
+    { class: 'retention' },
+    h('label', { class: 'inline', for: 'set-retention' }, '마지막 수정 뒤'),
+    retention,
+    h('span', { class: 'inline' }, '일이 지나면 삭제 (0 = 자동 삭제 안 함)'),
+    h('button', { class: 'btn small primary', type: 'submit' }, '저장'),
+  );
+  retentionForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const days = Number(retention.value);
+    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+      status.textContent = '보관 기간은 0부터 3650일 사이의 정수로 입력하세요.';
+      return;
+    }
+    if (days && !confirm(`「계속 저장」을 고르지 않은 문서 중 마지막 수정 뒤 ${days}일이 지난 문서는 바로 지워집니다. 지운 문서는 되살릴 수 없습니다. 저장할까요?`)) return;
+    try {
+      const s = await api.admin.updateSettings({ retentionDays: days });
+      showRetention(s.retentionDays);
+      status.textContent = s.retentionDays ? `보관 기간을 ${s.retentionDays}일로 정했습니다.` : '자동 삭제를 껐습니다.';
+    } catch (err) {
+      status.textContent = errorMessage(err);
+    }
+  });
+
   // ── 가입 신청 (승인 대기) ──
   function renderPending(): void {
     const list = users.filter((u) => u.pending).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -562,6 +596,7 @@ export async function showAdmin(root: HTMLElement): Promise<() => void> {
       const [o, u, s] = await Promise.all([api.admin.org(), api.admin.users(), api.admin.settings()]);
       [depts, users] = [o, u];
       approval.checked = s.signupApproval;
+      if (document.activeElement !== retention) showRetention(s.retentionDays);
       signupState.textContent = s.signupOpen
         ? '켜면 스스로 가입한 사람은 아래 「가입 신청」에서 승인해야 로그인할 수 있습니다. 끄면 가입하자마자 쓸 수 있습니다.'
         : '지금은 서버 설정(SIGNUP=closed)으로 스스로 가입할 수 없어, 관리자가 「구성원」에서 계정을 만듭니다. 가입을 열면 이 설정이 적용됩니다.';
@@ -595,6 +630,14 @@ export async function showAdmin(root: HTMLElement): Promise<() => void> {
         h('h2', {}, '가입 설정'),
         h('label', { class: 'switch', for: 'set-approval' }, approval, h('span', {}, '회원가입 시 관리자 승인 후 가입 완료')),
         signupState,
+      ),
+      h(
+        'section',
+        { class: 'card' },
+        h('h2', {}, '문서 보관 기간'),
+        h('p', { class: 'hint' }, '문서를 만들거나 올릴 때 「계속 저장」을 고르지 않은 문서(임시 문서)를 자동으로 지우는 기간입니다. 이 기능 전에 만든 문서는 계속 저장으로 봅니다.'),
+        retentionForm,
+        retentionState,
       ),
       h(
         'section',

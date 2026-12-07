@@ -45,6 +45,11 @@ export interface DocMeta {
   done?: Record<string, string>;
   /** 사람마다 마지막으로 고친 시각 (사람 id → 시각) */
   lastEdits?: Record<string, string>;
+  /**
+   * 계속 저장. false 면 관리자가 정한 보관 기간(마지막 수정 뒤 N일)이 지나면 자동으로 지운다.
+   * 이 기능 전에 만든 문서는 계속 저장으로 본다.
+   */
+  keep: boolean;
 }
 
 export interface StoreOptions {
@@ -84,6 +89,8 @@ export class Store {
     filename: string;
     owner: string;
     folderId?: string | null;
+    /** 계속 저장 (기본: 아니오 — 보관 기간이 지나면 지운다) */
+    keep?: boolean;
     base: Uint8Array;
     ydocUpdate: Uint8Array;
     model?: unknown;
@@ -103,6 +110,7 @@ export class Store {
       createdAt: now,
       updatedAt: now,
       save: null,
+      keep: input.keep === true,
     };
     await this.write(path.join(dir, 'base.bin'), input.base);
     if (input.model !== undefined) await this.write(path.join(dir, 'model.json'), JSON.stringify(input.model));
@@ -117,6 +125,7 @@ export class Store {
       // 예전 판에서 만든 문서
       meta.kind ??= 'hwpx';
       meta.folderId ??= null;
+      meta.keep ??= true; // 이 기능 전에 만든 문서는 지우지 않는다
       if (!meta.shares) meta.shares = (meta.editors ?? []).map((u) => ({ type: 'user' as const, id: u, role: 'edit' as const }));
       delete meta.editors;
       return meta;

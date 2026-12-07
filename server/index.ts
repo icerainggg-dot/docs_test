@@ -82,6 +82,8 @@ export interface CoeditServer {
   org: OrgStore;
   settings: SettingsStore;
   access: Access;
+  /** 보관 기간이 지난 임시 문서를 지금 지운다 (지운 문서 id) */
+  purgeExpired(now?: number): Promise<string[]>;
   readonly redirectPort: number | null;
   listen(port?: number, host?: string): Promise<number>;
   close(): Promise<void>;
@@ -115,6 +117,8 @@ function detectKind(bytes: Uint8Array, filename: string): DocKind {
   }
   return 'hwpx';
 }
+
+const DAY = 86400_000;
 
 export async function createServer({
   dataDir = process.env.DATA_DIR || path.join(here, '..', 'data'),
@@ -169,6 +173,26 @@ export async function createServer({
 
   /** 편집 권한이 있어도 「수정완료」를 누른 사람은 취소 전까지 보기 전용으로 연다. */
   const readOnlyFor = (meta: DocMeta, role: Role, userId: string): boolean => role === 'view' || (role === 'edit' && !!meta.done?.[userId]);
+
+  /**
+   * 보관 기간이 지난 임시 문서(계속 저장을 고르지 않은 문서)를 지운다.
+   * 기준은 마지막 수정 시각이고, 지금 누가 열어 둔 문서는 다음 차례로 미룬다. 지운 문서 id 를 돌려준다.
+   */
+  async function purgeExpired(now = Date.now()): Promise<string[]> {
+    const { retentionDays } = await settings.get();
+    if (!retentionDays) return [];
+    const gone: string[] = [];
+    for (const m of await store.list()) {
+      if (m.keep || now - Date.parse(m.updatedAt) < retentionDays * DAY) continue;
+      if (hocuspocus.documents.get(m.id)?.getConnectionsCount()) continue;
+      models.delete(m.id);
+      recentEdits.delete(m.id);
+      await store.remove(m.id);
+      gone.push(m.id);
+      log.log(`[자동 삭제] ${m.id} "${m.title}" — 마지막 수정 ${m.updatedAt}, 보관 기간 ${retentionDays}일`);
+    }
+    return gone;
+  }
 
   // Y 상태와 저장본을 기록한다. 문서가 열려 있으면 살아 있는 Y 문서를 쓴다.
   async function persist(id: string, ydoc: Y.Doc): Promise<Uint8Array | null> {
@@ -288,6 +312,7 @@ export async function createServer({
   async function docView(full: DocMeta, role: Role, userId: string): Promise<object> {
     const { done, lastEdits, ...meta } = full;
     void lastEdits;
+    const { retentionDays } = await settings.get();
     const owner = await users.get(meta.owner);
     const folder = await folders.get(meta.folderId);
     return {
@@ -296,6 +321,8 @@ export async function createServer({
       // 나의 「수정완료」 시각. 편집 권한을 받은 사람만 누를 수 있다(올린 사람은 아님).
       myDone: role === 'edit' ? (done?.[userId] ?? null) : null,
       canComplete: role === 'edit',
+      // 계속 저장하지 않는 문서가 자동으로 지워질 시각 (자동 삭제를 끄면 null)
+      expiresAt: meta.keep || !retentionDays ? null : new Date(Date.parse(meta.updatedAt) + retentionDays * DAY).toISOString(),
       ownerUser: owner ? await personView(owner) : null,
       shares: await grantsView(meta.shares),
       folder: folder ? { id: folder.id, name: folder.name } : null,
@@ -438,7 +465,8 @@ export async function createServer({
       res.status(400).json({ error: `문서를 열 수 없습니다: ${errorMessage(e)}` });
       return;
     }
-    const meta = await store.create({ kind, title, filename, owner: me(req).id, folderId, base, ydocUpdate: Y.encodeStateAsUpdate(ydoc), model });
+    const keep = req.query.keep === '1' || req.query.keep === 'true';
+    const meta = await store.create({ kind, title, filename, owner: me(req).id, folderId, keep, base, ydocUpdate: Y.encodeStateAsUpdate(ydoc), model });
     if (model) models.set(meta.id, model);
     res.status(201).json(await docView(meta, 'owner', me(req).id));
   }));
@@ -447,6 +475,25 @@ export async function createServer({
     const d = await docFor(req, res);
     if (!d) return;
     res.json({ ...(await docView(d.meta, d.role, me(req).id)), versions: await store.versions(d.meta.id) });
+  }));
+
+  // 계속 저장 켜기/끄기 (올린 사람). 끄면 관리자가 정한 보관 기간이 지나면 자동으로 지워진다.
+  api.put('/docs/:id/keep', express.json(), asyncRoute(async (req, res) => {
+    const d = await docFor(req, res, 'owner');
+    if (!d) return;
+    const keep = (req.body as { keep?: unknown } | undefined)?.keep;
+    if (typeof keep !== 'boolean') {
+      res.status(400).json({ error: 'keep 은 true 나 false 여야 합니다.' });
+      return;
+    }
+    const updated = await store.updateMeta(d.meta.id, { keep });
+    res.json(await docView(updated!, d.role, me(req).id));
+  }));
+
+  // 화면에 필요한 서버 설정
+  api.get('/config', asyncRoute(async (req, res) => {
+    const { retentionDays } = await settings.get();
+    res.json({ retentionDays });
   }));
 
   // 수정완료 / 완료 취소: 편집 권한을 받은 사람이 자기 몫의 편집을 마쳤다고 알린다.
@@ -677,7 +724,7 @@ export async function createServer({
     res.json(await org.list());
   }));
 
-  api.use('/admin', adminRouter({ users, org, folders, store, settings, signup, recheck }));
+  api.use('/admin', adminRouter({ users, org, folders, store, settings, signup, purgeExpired, recheck }));
 
   app.use('/api', api);
   app.use('/api', (req, res) => {
@@ -768,6 +815,12 @@ export async function createServer({
   }
   let redirect: http.Server | null = null;
 
+  // 한 시간마다(그리고 시작할 때) 보관 기간이 지난 임시 문서를 지운다.
+  const purge = (): void => void purgeExpired().catch((e: unknown) => log.error('[자동 삭제]', e));
+  const purgeTimer = setInterval(purge, 60 * 60_000);
+  purgeTimer.unref();
+  setTimeout(purge, 5_000).unref();
+
   return {
     app,
     server,
@@ -798,7 +851,9 @@ export async function createServer({
     get redirectPort(): number | null {
       return redirect ? (redirect.address() as AddressInfo).port : null;
     },
+    purgeExpired,
     async close() {
+      clearInterval(purgeTimer);
       hocuspocus.flushPendingStores();
       redirect?.close();
       await server.destroy();
