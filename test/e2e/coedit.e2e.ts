@@ -57,6 +57,7 @@ interface Locator {
   selectOption(value: { label: string }): Promise<unknown>;
   setInputFiles(file: { name: string; mimeType: string; buffer: Buffer }): Promise<void>;
   waitFor(opts?: { state?: string; timeout?: number }): Promise<void>;
+  dragTo(target: Locator): Promise<void>;
 }
 interface Page {
   goto(url: string): Promise<unknown>;
@@ -71,7 +72,7 @@ interface Page {
   waitForTimeout(ms: number): Promise<void>;
   evaluate<R>(fn: () => R): Promise<R>;
   evaluate<R, A>(fn: (arg: A) => R, arg: A): Promise<R>;
-  locator(sel: string): Locator;
+  locator(sel: string, opts?: { hasText?: string | RegExp }): Locator;
   getByRole(role: string, opts: { name: string | RegExp; exact?: boolean }): Locator;
   getByLabel(text: string, opts?: { exact?: boolean }): Locator;
   screenshot(opts: { path: string }): Promise<unknown>;
@@ -527,8 +528,9 @@ try {
   // ── 4) 업무 폴더: 구성원은 문서마다 공유받지 않아도 폴더 안 문서를 연다 ──
   await garam.goto(`${origin}/#/`);
   await garam.waitForSelector('.doc-list li');
-  garam.once('dialog', (d) => void d.accept('2027 예산 편성'));
   await garam.getByRole('button', { name: '+ 새 폴더' }).click();
+  await garam.getByLabel('폴더 이름').fill('2027 예산 편성');
+  await garam.getByRole('button', { name: '만들기', exact: true }).click();
   await garam.waitForURL(/#\/f\/f[a-z0-9]{11}$/);
   const folderId = garam.url().split('/').pop()!;
   await garam.waitForSelector('.folder-head >> text=2027 예산 편성');
@@ -550,13 +552,15 @@ try {
   await garam.waitForURL(new RegExp(`#/f/${folderId}$`));
   await garam.goto(`${origin}/#/`);
   await garam.waitForSelector('.doc-list li');
-  await garam.getByLabel('"시험 서식" 폴더 옮기기').selectOption({ label: '2027 예산 편성' });
+  await garam.getByLabel('"시험 서식" 폴더 옮기기').click();
+  await garam.locator('dialog.move-dialog label.pick', { hasText: '2027 예산 편성' }).click();
+  await garam.getByRole('button', { name: '옮기기', exact: true }).click();
   await waitFor(async () => (await srv.store.meta(hwpxId))!.folderId === folderId, '문서 옮기기');
 
   // 다온: 폴더가 보이고, 폴더 안 문서 두 개를 연다 (아까는 열 수 없던 한글 문서 포함)
   await daon.goto(`${origin}/#/`);
   await daon.reload();
-  await daon.getByRole('link', { name: /2027 예산 편성/ }).click();
+  await daon.locator('.folders a', { hasText: '2027 예산 편성' }).click();
   await daon.waitForURL(new RegExp(`#/f/${folderId}$`));
   await waitFor(async () => (await daon.locator('.doc-list li .doc-title').count()) === 2, '폴더 안 문서 두 개');
   await daon.getByRole('link', { name: '시험 서식', exact: true }).click();
@@ -617,11 +621,13 @@ try {
   assert.deepEqual(await bodyTexts(daon), before, '보기 전용에서는 고쳐지지 않는다');
 
   // ── 7) 하위 폴더 (3단계까지) ──
-  garam.once('dialog', (d) => void d.accept('정보화 예산'));
   await garam.getByRole('button', { name: '+ 하위 폴더' }).click();
+  await garam.getByLabel('폴더 이름').fill('정보화 예산');
+  await garam.getByRole('button', { name: '만들기', exact: true }).click();
   await garam.waitForSelector('.folder-head >> text=정보화 예산');
-  garam.once('dialog', (d) => void d.accept('서버 도입'));
   await garam.getByRole('button', { name: '+ 하위 폴더' }).click();
+  await garam.getByLabel('폴더 이름').fill('서버 도입');
+  await garam.getByRole('button', { name: '만들기', exact: true }).click();
   await garam.waitForSelector('.folder-head >> text=서버 도입');
   assert.equal(await garam.getByRole('button', { name: '+ 하위 폴더' }).count(), 0, '3단계에서는 더 만들 수 없다');
   assert.equal(await garam.locator('.crumbs a').count(), 2, '경로 표시');
@@ -634,6 +640,15 @@ try {
     await garam.screenshot({ path: path.join(shots, '7-tree.png') });
     await daon.screenshot({ path: path.join(shots, '8-readonly.png') });
   }
+
+  // ── 8) 끌어다 놓기: 문서 줄을 왼쪽 폴더에 놓으면 옮겨진다 ──
+  await garam.goto(`${origin}/#/`);
+  await garam.waitForSelector('.doc-list li .doc-title');
+  await garam.locator('.doc-list li', { hasText: '시험 서식' }).dragTo(garam.locator('.folders a', { hasText: '폴더 밖 문서' }));
+  await waitFor(async () => (await srv.store.meta(hwpxId))!.folderId === null, '끌어서 폴더 밖으로');
+  await garam.locator('.doc-list li', { hasText: '시험 서식' }).dragTo(garam.locator('.folders a', { hasText: '서버 도입' }));
+  const deep = (await srv.folders.all()).find((f) => f.name === '서버 도입')!;
+  await waitFor(async () => (await srv.store.meta(hwpxId))!.folderId === deep.id, '끌어서 하위 폴더로');
 
   assert.equal(failed, false, '페이지 오류가 없어야 한다');
   console.log('✓ 동시편집 e2e 시험 통과');

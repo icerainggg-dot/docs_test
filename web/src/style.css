@@ -166,8 +166,20 @@ input {
   overflow-wrap: anywhere;
 }
 .doc-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
   color: var(--muted);
   font-size: 13px;
+}
+.doc-sub > :not(:last-child):not(.in-folder)::after {
+  content: '·';
+  margin: 0 6px;
+  color: var(--muted);
+}
+.doc-sub > :has(+ .chip)::after {
+  content: none;
 }
 .doc-actions {
   display: flex;
@@ -1024,14 +1036,6 @@ dialog.share .actions {
   border: 1px solid var(--line);
   font-size: 12px;
 }
-select.move {
-  max-width: 140px;
-  padding: 3px 6px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
-  font-size: 13px;
-}
 @media (max-width: 720px) {
   .home-body {
     grid-template-columns: 1fr;
@@ -1526,15 +1530,6 @@ dialog.profile-dialog {
   font-size: 12px;
   color: var(--muted);
 }
-.keep-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 13px;
-  color: var(--muted);
-  white-space: nowrap;
-  cursor: pointer;
-}
 .doc-sub .expire {
   color: var(--muted);
 }
@@ -1556,4 +1551,310 @@ form.retention {
 /* 화면마다 그리는 그릇: 상자를 만들지 않아 #app 의 높이를 그대로 쓴다 */
 #app > .view {
   display: contents;
+}
+
+/* ── 문서 목록: 찾기·고르기·옮기기 ── */
+.status.err {
+  color: var(--danger);
+  font-weight: 600;
+}
+.status.ok {
+  color: #2b8a3e;
+}
+@media (prefers-color-scheme: dark) {
+  .status.ok {
+    color: #8ce99a;
+  }
+}
+.home-main > .status:empty {
+  min-height: 0;
+  margin: 0;
+}
+.home-main > .status:not(:empty) {
+  margin: 0 0 10px;
+}
+.list-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+.list-tools[hidden],
+.bulk-bar[hidden] {
+  display: none;
+}
+.doc-search {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+.doc-sort {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+.pick-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 17px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pick-all[hidden] {
+  display: none;
+}
+.pick-cell {
+  flex: none;
+  display: inline-flex;
+  width: 16px;
+}
+.pick-doc,
+.pick-all input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+}
+.doc-list li.picked {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.doc-list li[draggable='true'] {
+  cursor: grab;
+}
+.doc-list li[draggable='true'] a,
+.doc-list li[draggable='true'] button,
+.doc-list li[draggable='true'] input {
+  cursor: pointer;
+}
+.doc-list li.drag-src {
+  opacity: 0.45;
+}
+.bulk-bar {
+  position: sticky;
+  top: 8px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+}
+.bulk-bar .hint {
+  margin: 0;
+  font-size: 12px;
+}
+.doc-list .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 28px 20px;
+  line-height: 1.6;
+}
+.doc-list .empty strong {
+  color: var(--ink);
+}
+.nav-empty {
+  margin: 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.drop-tip {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
+a.in-folder {
+  color: var(--muted);
+  text-decoration: none;
+}
+a.in-folder:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+span.chip {
+  margin-left: 0;
+  cursor: default;
+}
+.chip.keep.on {
+  border-color: color-mix(in srgb, #2f9e44 50%, var(--line));
+  color: #2b8a3e;
+}
+button.chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  .chip.keep.on {
+    color: #8ce99a;
+  }
+}
+.doc-sub > .when,
+.doc-sub > .expire {
+  white-space: nowrap;
+}
+
+/* 끌어다 놓기: 놓을 수 있는 폴더는 점선, 그 위에 있으면 채운다 */
+.dragging-docs .folders a[data-drop] {
+  outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.dragging-docs .folders a:not([data-drop]) {
+  opacity: 0.45;
+}
+.folders a.drop-over {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.drag-ghost {
+  position: fixed;
+  top: -100px;
+  left: 0;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+  font-size: 13px;
+}
+.home-main {
+  position: relative;
+}
+.home-main.file-over::after {
+  content: attr(data-drop-label);
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 3px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 12%, color-mix(in srgb, var(--bg) 85%, transparent));
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+/* 폴더 고르기 창 */
+dialog.move-dialog {
+  width: min(460px, calc(100vw - 24px));
+}
+.move-dialog .hint {
+  margin: 4px 0 12px;
+}
+.pick-filter {
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+.pick-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(50vh, 360px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 4px;
+}
+.pick-list label.pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.pick-list label.pick[hidden] {
+  display: none;
+}
+.pick-list label.pick:hover {
+  background: var(--bg);
+}
+.pick-list label.pick:has(input:checked) {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 600;
+}
+.pick-list label.pick.here {
+  cursor: default;
+  color: var(--muted);
+}
+.pick-list label.lv1 {
+  padding-left: 30px;
+}
+.pick-list label.lv2 {
+  padding-left: 50px;
+}
+.pick-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pick-note {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.move-dialog .actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+.move-dialog .actions .spacer {
+  flex: 1;
+}
+@media (max-width: 720px) {
+  .list-tools {
+    flex-wrap: wrap;
+  }
+  .doc-search {
+    flex-basis: 100%;
+    order: -1;
+  }
+  .drop-tip {
+    display: none;
+  }
+  .bulk-bar .hint {
+    display: none;
+  }
 }

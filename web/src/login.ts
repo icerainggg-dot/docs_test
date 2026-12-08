@@ -16,7 +16,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
   let info: SignupInfo | null = null;
 
   const status = h('p', { class: 'status', role: 'status' });
-  const username = h('input', { type: 'text', id: 'login-username', autocomplete: 'username', required: true, maxlength: '32', autocapitalize: 'off', 'aria-describedby': 'login-username-msg' });
+  const username = h('input', { type: 'text', id: 'login-username', autocomplete: 'username', required: true, maxlength: '32', autocapitalize: 'off', placeholder: '사번', 'aria-describedby': 'login-username-msg' });
   const usernameMsg = h('p', { class: 'field-msg', id: 'login-username-msg', 'aria-live': 'polite' });
   const name = h('input', { type: 'text', id: 'login-name', autocomplete: 'name', maxlength: '40' });
   const jobTitle = h('input', { type: 'text', id: 'login-title', maxlength: '40', placeholder: '예: 주무관 (나중에 「내 정보」에서 바꿀 수 있습니다)' });
@@ -97,7 +97,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     dept.required = su;
     username.inputMode = su ? 'numeric' : '';
     username.maxLength = su ? 10 : 32;
-    username.placeholder = su ? '사번 (숫자 8~10자리)' : '';
+    username.placeholder = su ? '숫자 8~10자리' : '사번';
     password.autocomplete = su ? 'new-password' : 'current-password';
     toggle.textContent = su ? '이미 계정이 있으면 로그인' : '계정이 없으면 가입하기';
     status.textContent = '';
@@ -118,7 +118,7 @@ export async function showLogin(root: HTMLElement): Promise<() => void> {
     'form',
     { class: 'card login-form' },
     title,
-    h('div', { class: 'field' }, h('label', { for: 'login-username' }, '아이디'), username, usernameMsg),
+    h('div', { class: 'field' }, h('label', { for: 'login-username' }, '아이디 (사번)'), username, usernameMsg),
     nameRow,
     deptRow,
     titleRow,
