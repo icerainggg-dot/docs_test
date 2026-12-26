@@ -575,7 +575,8 @@ input {
   color: var(--muted);
 }
 .field input,
-.field select {
+.field select,
+.field textarea {
   width: 100%;
   padding: 9px 10px;
   border: 1px solid var(--line);
@@ -1898,6 +1899,22 @@ dialog.move-dialog {
   background: var(--panel);
   color: var(--ink);
 }
+.formatbar .style-select {
+  height: 28px;
+  max-width: 96px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.formatbar .tool.head {
+  font-size: 13px;
+  font-weight: 600;
+}
+.field textarea {
+  resize: vertical;
+  min-height: 4.5em;
+}
 .formatbar .script sup,
 .formatbar .script sub {
   font-size: 10px;
@@ -2033,7 +2050,9 @@ kbd {
   gap: 6px;
 }
 .form-dialog select {
-  height: 34px;
+  height: 38px;
+  padding-top: 0;
+  padding-bottom: 0;
 }
 .print-frame {
   position: fixed;

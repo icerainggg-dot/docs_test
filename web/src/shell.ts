@@ -164,7 +164,7 @@ export interface FormField {
   name: string;
   label: string;
   value: string;
-  type?: 'number' | 'text' | 'select' | 'checkbox';
+  type?: 'number' | 'text' | 'select' | 'checkbox' | 'textarea';
   min?: number;
   max?: number;
   step?: number;
@@ -177,7 +177,12 @@ export interface FormField {
 export function formDialog(title: string, fields: FormField[], submit = '확인'): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
     const dialog = h('dialog', { class: `share form-dialog${fields.length > 6 ? ' wide' : ''}`, 'aria-label': title });
-    const inputs = fields.map((f): HTMLInputElement | HTMLSelectElement => {
+    const inputs = fields.map((f): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement => {
+      if (f.type === 'textarea') {
+        const ta = h('textarea', { name: f.name, id: `fd-${f.name}`, rows: '3' });
+        ta.value = f.value;
+        return ta;
+      }
       if (f.type === 'select') {
         const sel = h('select', { name: f.name, id: `fd-${f.name}` });
         for (const [v, label] of f.options ?? []) sel.append(h('option', { value: v }, label));
@@ -218,7 +223,7 @@ export function formDialog(title: string, fields: FormField[], submit = '확인'
     document.body.append(dialog);
     dialog.showModal();
     const first = inputs[0];
-    if (first instanceof HTMLInputElement && first.type !== 'checkbox') first.select();
+    if ((first instanceof HTMLInputElement && first.type !== 'checkbox') || first instanceof HTMLTextAreaElement) first.select();
     else first?.focus();
   });
 }

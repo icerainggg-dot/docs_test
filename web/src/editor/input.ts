@@ -15,6 +15,11 @@ export interface InputUi {
   cellFill?(): void;
   tableAdd?(): void;
   tableDelete?(): void;
+  pageSetup?(): void;
+  /** 스타일 고르기 (F6) */
+  style?(): void;
+  /** 그림 파일 넣기 (붙여넣기·끌어 놓기) */
+  insertImage?(file: File): void;
   /** 명령이 안 될 때 까닭을 알린다 */
   notify?(msg: string): void;
 }
@@ -238,6 +243,27 @@ export function bindInput(editor: Editor, view: View, ui: InputUi = {}): void {
       ui.symbols?.();
       return;
     }
+    if (!composing && e.key === 'F7') {
+      e.preventDefault();
+      ui.pageSetup?.();
+      return;
+    }
+    if (!composing && e.key === 'F6') {
+      e.preventDefault();
+      ui.style?.();
+      return;
+    }
+    // 한/글: Ctrl+Shift+Insert 문단 번호, Ctrl+Shift+Delete 글머리표, Ctrl+숫자패드 −/+ 한 수준 증가/감소
+    if (!composing && mod(e) && e.shiftKey && (e.key === 'Insert' || e.key === 'Delete')) {
+      e.preventDefault();
+      report(editor.toggleHead(e.key === 'Insert' ? 'num' : '●'));
+      return;
+    }
+    if (!composing && mod(e) && (e.code === 'NumpadSubtract' || e.code === 'NumpadAdd')) {
+      e.preventDefault();
+      report(editor.stepLevel(e.code === 'NumpadSubtract' ? 1 : -1));
+      return;
+    }
     if (!composing && e.key === 'F1') {
       e.preventDefault();
       ui.help?.();
@@ -354,6 +380,11 @@ export function bindInput(editor: Editor, view: View, ui: InputUi = {}): void {
   ta.addEventListener('paste', (e) => {
     const text = e.clipboardData?.getData('text/plain') ?? '';
     e.preventDefault();
+    const image = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+    if (image && !text) {
+      ui.insertImage?.(image);
+      return;
+    }
     let rich: RichClip | null = null;
     for (const type of [RICH_MIME, RICH_FALLBACK]) {
       if (rich) break;
@@ -398,6 +429,19 @@ export function bindInput(editor: Editor, view: View, ui: InputUi = {}): void {
     dragging = false;
     if (pagesEl.hasPointerCapture(e.pointerId)) pagesEl.releasePointerCapture(e.pointerId);
   };
+  // 그림 파일을 쪽에 끌어 놓으면 놓은 자리 문단 뒤에 넣는다
+  pagesEl.addEventListener('dragover', (e) => {
+    if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === 'file')) e.preventDefault();
+  });
+  pagesEl.addEventListener('drop', (e) => {
+    const image = [...(e.dataTransfer?.files ?? [])].find((f) => f.type.startsWith('image/'));
+    if (!image) return;
+    e.preventDefault();
+    const pos = view.posFromPoint(e.clientX, e.clientY);
+    if (pos) editor.setCaret(pos);
+    view.focus();
+    ui.insertImage?.(image);
+  });
   pagesEl.addEventListener('pointerup', stop);
   pagesEl.addEventListener('pointercancel', stop);
 }

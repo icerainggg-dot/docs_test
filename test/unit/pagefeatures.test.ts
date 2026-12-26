@@ -14,16 +14,16 @@ import { renderHwpx } from '../../server/saver.ts';
 const base = sampleHwpx();
 const seed = seedUpdate(base);
 
-type AnyDoc = Record<string, (...a: unknown[]) => string>;
+type AnyDoc = ReturnType<typeof openDocument>;
 const J = <T = Record<string, unknown>>(s: string): T => JSON.parse(s) as T;
 
-/** 2x2 빨간 PNG */
-const PNG = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANBAECw4ZhNQAAAABJRU5ErkJggg==', 'base64'));
+/** 40x20 빨간 PNG */
+const PNG = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nGM4o6Q0IIhh1OJRi0ctHrV41OJRi0ctHrV45FgMAJxAUi7vNQYmAAAAAElFTkSuQmCC', 'base64'));
 
-function saved(ydoc: Y.Doc): { doc: AnyDoc & { free(): void; pageCount(): number }; files: Record<string, Uint8Array> } {
+function saved(ydoc: Y.Doc): { doc: AnyDoc; files: Record<string, Uint8Array> } {
   const { bytes, diffs } = renderHwpx(base, ydoc);
   assert.deepEqual(diffs, []);
-  return { doc: openDocument(bytes) as unknown as AnyDoc & { free(): void; pageCount(): number }, files: unzipSync(bytes) };
+  return { doc: openDocument(bytes), files: unzipSync(bytes) };
 }
 
 test('편집 용지·다단·쪽 번호: 다른 참여자·저장 파일에 같게, 실행 취소하면 원래대로', () => {
@@ -112,8 +112,8 @@ test('문단 번호·글머리표: 수준, 동시편집, 저장, 끄기', () => 
   assert.equal(head(a.hwp, 2), 'Number/1');
   const { doc } = saved(a.ydoc);
   try {
-    assert.equal(head(doc as never, 1), 'Number/1');
-    assert.equal(head(doc as never, 4), 'Bullet/0');
+    assert.equal(head(doc, 1), 'Number/1');
+    assert.equal(head(doc, 4), 'Bullet/0');
   } finally {
     doc.free();
   }
@@ -173,7 +173,7 @@ test('그림: 넣기·크기·지우기가 다른 참여자와 저장 파일에'
   const a = makePeer(base, seed);
   const b = makePeer(base, seed);
   const sync = connect(a, b);
-  const key = tops.insertPicture(a.ydoc, a.body, 0, { data: PNG, ext: 'png', w: 7500, h: 7500, nw: 2, nh: 2, desc: '로고' });
+  const key = tops.insertPicture(a.ydoc, a.body, 0, { data: PNG, ext: 'png', w: 7500, h: 7500, nw: 40, nh: 20, desc: '로고' });
   sync();
   for (const p of [a, b]) {
     const pp = J<{ width: number; treatAsChar: boolean }>(p.hwp.getPictureProperties(0, 1, 0));

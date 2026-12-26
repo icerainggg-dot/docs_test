@@ -10,7 +10,7 @@ import { View } from './editor/view.ts';
 import { fontControls } from './fontbar.ts';
 import { bindInput } from './editor/input.ts';
 import type { InputUi } from './editor/input.ts';
-import { formatBar, charShapeDialog, paraShapeDialog, findPanel, symbolsDialog, cellFillDialog, tableAddDialog, tableDeleteDialog, helpDialog, printDoc } from './docdialogs.ts';
+import { formatBar, charShapeDialog, paraShapeDialog, findPanel, symbolsDialog, cellFillDialog, tableAddDialog, tableDeleteDialog, helpDialog, printDoc, pageSetupDialog, columnsDialog, pageNumberDialog, headerFooterDialog, insertImageFile, pickImageFile, pictureSizeDialog, cellBorderDialog } from './docdialogs.ts';
 import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog, progressButtons } from './shell.ts';
 import { readOnlyOf } from './status.ts';
 
@@ -108,9 +108,23 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     cellFill: () => cellFillDialog(ed, view, flash),
     tableAdd: () => void tableAddDialog(ed, flash).then(() => view.focus()),
     tableDelete: () => void tableDeleteDialog(ed, flash).then(() => view.focus()),
+    pageSetup: () => void pageSetupDialog(ed, flash).then(() => view.focus()),
+    style: () => {
+      const sel = document.querySelector<HTMLSelectElement>('.style-select');
+      if (sel && !sel.disabled) sel.focus();
+    },
+    insertImage: (file) => void insertImageFile(ed, flash, file).then(() => view.focus()),
     notify: flash,
   };
-  const fbar = formatBar(ed, view, flash, ui);
+  const back = (): void => view.focus();
+  const fbar = formatBar(ed, view, flash, {
+    ...ui,
+    columns: () => void columnsDialog(ed, flash).then(back),
+    pageNumber: () => void pageNumberDialog(ed, flash).then(back),
+    headerFooter: (header) => void headerFooterDialog(ed, flash, header).then(back),
+    pictureFile: () => pickImageFile(ed, flash, back),
+    pictureSize: () => void pictureSizeDialog(ed, flash).then(back),
+  });
   cleanups.push(fbar.cleanup);
   // 표 메뉴. 항목마다 지금 위치에서 쓸 수 있는지 따로 판단한다.
   type Where = 'body' | 'cell' | 'merged' | 'range';
@@ -146,6 +160,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     ['칸 나누기', ['merged', 'range'], () => ed.splitBlock()],
     ['칸 크기…', ['cell', 'merged'], resizeCell],
     ['칸 배경색…', ['cell', 'merged', 'range'], () => (ui.cellFill(), null)],
+    ['칸 테두리…', ['cell', 'merged', 'range'], () => cellBorderDialog(ed, flash).then(() => null)],
     ['행 높이 같게', ['range'], () => ed.equalizeBlock('height')],
     ['열 너비 같게', ['range'], () => ed.equalizeBlock('width')],
     ['블록 합계', ['range'], () => ed.blockCalc('sum')],

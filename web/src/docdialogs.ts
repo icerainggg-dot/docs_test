@@ -1,5 +1,6 @@
 // 한글 편집 화면의 둘째 도구 줄(문단·글자 모양)과 대화상자들:
-// 글자 모양, 문단 모양, 찾기·바꾸기, 문자표, 칸 배경, 칸 넣기·지우기, 단축키 안내, 인쇄
+// 글자 모양, 문단 모양, 찾기·바꾸기, 문자표, 칸 배경·테두리, 칸 넣기·지우기, 편집 용지, 다단, 쪽 번호,
+// 머리말·꼬리말, 그림, 단축키 안내, 인쇄
 
 import { h } from './api.ts';
 import { formDialog } from './shell.ts';
@@ -7,8 +8,8 @@ import { ALIGN_NAMES } from './editor/editor.ts';
 import type { Editor, FormatState } from './editor/editor.ts';
 import type { View } from './editor/view.ts';
 import type { InputUi } from './editor/input.ts';
-import { RATIO_MIN, RATIO_MAX, SPACING_MIN, SPACING_MAX, LINE_SPACING_MIN, LINE_SPACING_MAX, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../../src/shared/hwp-adapter.ts';
-import type { Align, TextAttrs } from '../../src/shared/hwp-adapter.ts';
+import { BULLETS, PIC_EXTS, PIC_MAX_BYTES, RATIO_MIN, RATIO_MAX, SPACING_MIN, SPACING_MAX, LINE_SPACING_MIN, LINE_SPACING_MAX, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../../src/shared/hwp-adapter.ts';
+import type { Align, TextAttrs, BorderStyle } from '../../src/shared/hwp-adapter.ts';
 
 type Flash = (msg: string) => void;
 
@@ -56,7 +57,58 @@ export interface FormatBar {
   cleanup(): void;
 }
 
-export function formatBar(ed: Editor, view: View, flash: Flash, ui: Required<Pick<InputUi, 'find' | 'symbols' | 'charShape' | 'paraShape' | 'print' | 'help' | 'cellFill'>>): FormatBar {
+/** 아래로 펼치는 메뉴. 단추 아래에 띄우고, 바깥을 누르면 닫는다. */
+function dropMenu(button: HTMLButtonElement, label: string, items: ([string, () => void, (() => boolean)?] | null)[]): { menu: HTMLElement; cleanup(): void } {
+  const menu = h('div', { class: 'menu', role: 'menu', hidden: true, 'aria-label': label });
+  const close = (): void => {
+    menu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+  };
+  const entries: { el: HTMLButtonElement; enabled?: () => boolean }[] = [];
+  for (const item of items) {
+    if (!item) {
+      menu.append(h('hr', {}));
+      continue;
+    }
+    const [text, run, enabled] = item;
+    const el = h('button', { type: 'button', role: 'menuitem', class: text.endsWith('지우기') ? 'danger' : '', onmousedown: keepFocus, onclick: () => { close(); run(); } }, text);
+    entries.push({ el, enabled });
+    menu.append(el);
+  }
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-expanded', 'false');
+  button.addEventListener('click', () => {
+    if (!menu.hidden) return close();
+    for (const e of entries) e.el.disabled = e.enabled ? !e.enabled() : false;
+    const r = button.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 220))}px`;
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+  });
+  const onDown = (e: Event): void => {
+    if (!menu.hidden && !menu.contains(e.target as Node) && !button.contains(e.target as Node)) close();
+  };
+  document.addEventListener('pointerdown', onDown);
+  document.body.append(menu);
+  return {
+    menu,
+    cleanup() {
+      document.removeEventListener('pointerdown', onDown);
+      menu.remove();
+    },
+  };
+}
+
+export type FormatUi = Required<Pick<InputUi, 'find' | 'symbols' | 'charShape' | 'paraShape' | 'print' | 'help' | 'cellFill' | 'pageSetup' | 'style'>> & {
+  columns(): void;
+  pageNumber(): void;
+  headerFooter(header: boolean): void;
+  pictureFile(): void;
+  pictureSize(): void;
+};
+
+export function formatBar(ed: Editor, view: View, flash: Flash, ui: FormatUi): FormatBar {
   const ro = ed.readOnly;
   const report = (err: string | null | boolean | undefined): void => {
     if (typeof err === 'string') flash(err);
@@ -168,34 +220,87 @@ export function formatBar(ed: Editor, view: View, flash: Flash, ui: Required<Pic
 
   const fillBtn = btn('칸 배경', '표 칸 배경색 (칸 블록에서 C)', () => ui.cellFill(), 'text-tool', ro);
 
+  // 스타일 (F6)
+  const styles = ed.paraStyles();
+  const stSel = h('select', { class: 'tool style-select', title: '스타일 (F6)', 'aria-label': '스타일', disabled: ro || !styles.length });
+  stSel.append(...styles.map((x) => h('option', { value: String(x.id) }, x.name)));
+  stSel.addEventListener('change', () => report(ed.applyParaStyle(Number(stSel.value))));
+
+  // 문단 번호·글머리표
+  const numBtn = btn('1.', '문단 번호 (Ctrl+Shift+Insert) — 1. 가. 1) 가) … 수준은 Ctrl+숫자패드 −/+', () => report(ed.toggleHead('num')), 'head', ro);
+  let lastBullet = '●';
+  const bulBtn = btn('●', '글머리표 (Ctrl+Shift+Delete)', () => report(ed.toggleHead(lastBullet)), 'head hl-apply', ro);
+  const bulMore = btn('▾', '글머리표 모양 고르기', () => undefined, 'hl-more', ro);
+  const bulMenu = dropMenu(bulMore, '글머리표 모양', BULLETS.map((b): [string, () => void] => [`${b}  글머리표`, () => {
+    lastBullet = b;
+    bulBtn.textContent = b;
+    report(ed.toggleHead(b));
+  }]));
+  const lvDown = btn('⇥', '한 수준 감소 (Ctrl+숫자패드 −) — 번호를 안쪽으로', () => report(ed.stepLevel(1)), 'head', ro);
+  const lvUp = btn('⇤', '한 수준 증가 (Ctrl+숫자패드 +) — 번호를 바깥쪽으로', () => report(ed.stepLevel(-1)), 'head', ro);
+
+  // 쪽 메뉴
+  const pageBtn = btn('쪽 ▾', '쪽: 편집 용지·다단·쪽 번호·머리말·꼬리말', () => undefined, 'text-tool', ro);
+  const pageMenu = dropMenu(pageBtn, '쪽', [
+    ['편집 용지… (F7)', () => ui.pageSetup()],
+    ['다단…', () => ui.columns()],
+    ['쪽 번호…', () => ui.pageNumber()],
+    null,
+    ['머리말…', () => ui.headerFooter(true)],
+    ['꼬리말…', () => ui.headerFooter(false)],
+    null,
+    ['쪽 나누기 (Ctrl+Enter)', () => report(ed.pageBreak())],
+  ]);
+  // 그림 메뉴
+  const picBtn = btn('그림 ▾', '그림 넣기·크기·지우기', () => undefined, 'text-tool', ro);
+  const picMenu = dropMenu(picBtn, '그림', [
+    ['그림 넣기…', () => ui.pictureFile()],
+    ['그림 크기…', () => ui.pictureSize(), () => !!ed.pictureAtCaret()],
+    ['그림 지우기', () => report(ed.deletePictureAtCaret()), () => !!ed.pictureAtCaret()],
+  ]);
+
   const el = h(
     'div',
     { class: 'toolbar formatbar', role: 'toolbar', 'aria-label': '문단·글자 모양' },
+    stSel,
+    h('span', { class: 'sep' }),
     ...alignBtns,
     h('span', { class: 'sep' }),
-    h('label', { class: 'ls-label', title: '줄 간격' }, '줄 간격', lsSel),
+    lsSel,
     h('span', { class: 'sep' }),
     supBtn,
     subBtn,
     h('span', { class: 'split' }, hlBtn, hlMore),
     h('span', { class: 'sep' }),
-    btn('글자 모양…', '글자 모양 (Alt+L)', () => ui.charShape(), 'text-tool', ro),
-    btn('문단 모양…', '문단 모양 (Alt+T)', () => ui.paraShape(), 'text-tool', ro),
+    btn('글자…', '글자 모양 (Alt+L)', () => ui.charShape(), 'text-tool', ro),
+    btn('문단…', '문단 모양 (Alt+T)', () => ui.paraShape(), 'text-tool', ro),
     btn('모양 복사', '모양 복사 (Alt+C) — 커서 자리 모양을 담고, 고른 곳에서 다시 누르면 입힙니다', () => ed.copyShape(), 'text-tool', ro),
-    btn('쪽 나누기', '쪽 나누기 (Ctrl+Enter)', () => report(ed.pageBreak()), 'text-tool', ro),
+    h('span', { class: 'sep' }),
+    numBtn,
+    h('span', { class: 'split' }, bulBtn, bulMore),
+    lvDown,
+    lvUp,
+    h('span', { class: 'sep' }),
+    pageBtn,
+    picBtn,
     fillBtn,
     h('span', { class: 'sep' }),
     btn('찾기', '찾기 (Ctrl+F) · 바꾸기 (Ctrl+H)', () => ui.find(false), 'text-tool'),
     btn('문자표', '문자표 (Ctrl+F10)', () => ui.symbols(), 'text-tool', ro),
     btn('인쇄', '인쇄 (Ctrl+P)', () => ui.print(), 'text-tool'),
     h('span', { class: 'grow' }),
-    btn('단축키', '단축키 안내 (F1)', () => ui.help(), 'text-tool'),
+    btn('?', '단축키 안내 (F1)', () => ui.help(), 'text-tool help-tool'),
   );
 
   function refresh(): void {
     const ps = ed.paraState();
     const fs = ed.formatState();
     for (const b of alignBtns) b.setAttribute('aria-pressed', String(b.dataset.align === ps.align));
+    if (document.activeElement !== stSel && styles.length) stSel.value = String(ed.styleAt());
+    const head = ed.headAt();
+    numBtn.setAttribute('aria-pressed', String(head.hd === 'num'));
+    bulBtn.setAttribute('aria-pressed', String(!!head.hd && head.hd !== 'num'));
+    lvDown.disabled = lvUp.disabled = ro || !head.hd;
     supBtn.setAttribute('aria-pressed', String(fs.sup));
     subBtn.setAttribute('aria-pressed', String(fs.sub));
     if (document.activeElement !== lsSel) {
@@ -213,6 +318,9 @@ export function formatBar(ed: Editor, view: View, flash: Flash, ui: Required<Pic
     el,
     refresh,
     cleanup() {
+      bulMenu.cleanup();
+      pageMenu.cleanup();
+      picMenu.cleanup();
       document.removeEventListener('pointerdown', onDocDown);
       hlMenu.remove();
     },
@@ -438,6 +546,170 @@ export function cellFillDialog(ed: Editor, view: View, flash: Flash): void {
   dialog.showModal();
 }
 
+// ── 칸 테두리 ─────────────────────────────────────────────────
+
+const BORDER_NAMES: [BorderStyle, string][] = [
+  ['solid', '실선'],
+  ['thick', '굵은 실선'],
+  ['double', '이중선'],
+  ['dotted', '점선'],
+  ['dashed', '긴 점선'],
+  ['none', '선 없음'],
+];
+
+export async function cellBorderDialog(ed: Editor, flash: Flash): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  if (!ed.tableContext()) return flash('표 칸 안에 커서를 두거나 칸 블록(F5)을 고르세요.');
+  const v = await formDialog('칸 테두리', [
+    { name: 'style', label: '테두리 (네 변 모두)', value: 'solid', type: 'select', options: [...BORDER_NAMES, ['reset', '원래대로']], hint: ed.cellSel ? '고른 칸들에 입힙니다.' : '커서가 있는 칸에 입힙니다. 여러 칸은 F5 나 마우스로 고르세요.' },
+  ], '입히기');
+  if (!v) return;
+  const err = ed.borderCells(v.style === 'reset' ? null : (v.style as BorderStyle));
+  if (err) flash(err);
+}
+
+// ── 쪽: 편집 용지 (F7) · 다단 · 쪽 번호 · 머리말·꼬리말 ───────
+
+const MM = 283.465;
+const toMm = (hu: number): string => String(Math.round((hu / MM) * 10) / 10);
+const toHu = (mm: string): number => Math.round(Number(mm) * MM);
+/** 용지 크기 (mm) */
+const PAPERS: [string, string, number, number][] = [
+  ['a4', 'A4 (210×297)', 210, 297],
+  ['a3', 'A3 (297×420)', 297, 420],
+  ['b5', 'B5 (182×257)', 182, 257],
+  ['b4', 'B4 (257×364)', 257, 364],
+  ['letter', 'Letter (216×279)', 215.9, 279.4],
+  ['legal', 'Legal (216×356)', 215.9, 355.6],
+];
+
+export async function pageSetupDialog(ed: Editor, flash: Flash): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  const cur = ed.pageSetup();
+  const near = (a: number, b: number): boolean => Math.abs(a - b) < 1.5;
+  const paper = PAPERS.find(([, , w, h2]) => near(cur.width / MM, w) && near(cur.height / MM, h2))?.[0] ?? 'custom';
+  const v = await formDialog('편집 용지', [
+    { name: 'paper', label: '용지 종류', value: paper, type: 'select', options: [...PAPERS.map(([k, n]): [string, string] => [k, n]), ['custom', '사용자 정의 (아래 폭·길이)']] },
+    { name: 'orient', label: '용지 방향', value: cur.landscape ? 'land' : 'port', type: 'select', options: [['port', '세로'], ['land', '가로']] },
+    { name: 'w', label: '폭 (mm, 사용자 정의)', value: toMm(cur.width), type: 'number', min: 50, max: 1000, step: 0.1 },
+    { name: 'h', label: '길이 (mm, 사용자 정의)', value: toMm(cur.height), type: 'number', min: 50, max: 1000, step: 0.1 },
+    { name: 'mt', label: '위쪽 여백 (mm)', value: toMm(cur.marginTop), type: 'number', min: 0, max: 200, step: 0.1 },
+    { name: 'mb', label: '아래쪽 여백 (mm)', value: toMm(cur.marginBottom), type: 'number', min: 0, max: 200, step: 0.1 },
+    { name: 'ml', label: '왼쪽 여백 (mm)', value: toMm(cur.marginLeft), type: 'number', min: 0, max: 200, step: 0.1 },
+    { name: 'mr', label: '오른쪽 여백 (mm)', value: toMm(cur.marginRight), type: 'number', min: 0, max: 200, step: 0.1 },
+    { name: 'mh', label: '머리말 (mm)', value: toMm(cur.marginHeader), type: 'number', min: 0, max: 200, step: 0.1 },
+    { name: 'mf', label: '꼬리말 (mm)', value: toMm(cur.marginFooter), type: 'number', min: 0, max: 200, step: 0.1 },
+  ], '바꾸기');
+  if (!v) return;
+  const known = PAPERS.find(([k]) => k === v.paper);
+  const err = ed.setPageSetup({
+    width: known ? Math.round(known[2] * MM) : toHu(v.w!),
+    height: known ? Math.round(known[3] * MM) : toHu(v.h!),
+    landscape: v.orient === 'land',
+    marginTop: toHu(v.mt!),
+    marginBottom: toHu(v.mb!),
+    marginLeft: toHu(v.ml!),
+    marginRight: toHu(v.mr!),
+    marginHeader: toHu(v.mh!),
+    marginFooter: toHu(v.mf!),
+  });
+  if (err) flash(err);
+}
+
+export async function columnsDialog(ed: Editor, flash: Flash): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  const v = await formDialog('다단', [
+    { name: 'n', label: '단 수', value: String(ed.columns()), type: 'select', options: [['1', '1단'], ['2', '2단'], ['3', '3단']], hint: '커서가 있는 구역 전체에 적용합니다. 단 사이 간격은 4mm 입니다.' },
+  ], '바꾸기');
+  if (!v) return;
+  const err = ed.setColumns(Number(v.n));
+  if (err) flash(err);
+}
+
+const PAGE_NUMBER_POS: [string, string][] = [
+  ['0', '넣지 않음'],
+  ['1', '위 왼쪽'],
+  ['2', '위 가운데'],
+  ['3', '위 오른쪽'],
+  ['4', '아래 왼쪽'],
+  ['5', '아래 가운데'],
+  ['6', '아래 오른쪽'],
+  ['7', '바깥쪽 위'],
+  ['8', '바깥쪽 아래'],
+];
+
+export async function pageNumberDialog(ed: Editor, flash: Flash): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  const cur = ed.pageNumber();
+  const v = await formDialog('쪽 번호 매기기', [
+    { name: 'pos', label: '번호 위치', value: String(cur.pos || 5), type: 'select', options: PAGE_NUMBER_POS },
+    { name: 'dash', label: '줄표 넣기 ( - 1 - )', value: cur.dash ? '1' : '', type: 'checkbox' },
+  ], '넣기');
+  if (!v) return;
+  const err = ed.setPageNumber({ pos: Number(v.pos), dash: v.dash === '1' });
+  if (err) flash(err);
+}
+
+export async function headerFooterDialog(ed: Editor, flash: Flash, header: boolean): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  const name = header ? '머리말' : '꼬리말';
+  const cur = ed.headerFooter(header);
+  const v = await formDialog(name, [
+    { name: 'text', label: `${name} 글 (줄바꿈으로 여러 줄)`, value: cur.text, type: 'textarea', hint: `비우고 [적용]하면 ${name}을 없앱니다. 모든 쪽(양쪽)에 같게 나옵니다.` },
+    { name: 'align', label: '정렬', value: cur.align, type: 'select', options: (['left', 'center', 'right', 'justify'] as Align[]).map((a): [string, string] => [a, ALIGN_NAMES[a]]) },
+  ], '적용');
+  if (!v) return;
+  const err = ed.setHeaderFooter(header, { text: v.text ?? '', align: v.align as Align });
+  if (err) flash(err);
+}
+
+// ── 그림 ──────────────────────────────────────────────────────
+
+/** 그림 파일을 읽어 커서 문단 뒤에 넣는다 */
+export async function insertImageFile(ed: Editor, flash: Flash, file: File): Promise<void> {
+  if (ed.readOnly) return flash('보기 권한으로는 고칠 수 없습니다.');
+  const ext = (file.type.split('/')[1] ?? file.name.split('.').pop() ?? '').toLowerCase().replace('x-ms-bmp', 'bmp');
+  if (!PIC_EXTS.includes(ext)) return flash('PNG·JPG·GIF·BMP 그림만 넣을 수 있습니다.');
+  if (file.size > PIC_MAX_BYTES) return flash('그림은 5MB 까지 넣을 수 있습니다.');
+  let w = 0;
+  let hgt = 0;
+  try {
+    const bmp = await createImageBitmap(file);
+    w = bmp.width;
+    hgt = bmp.height;
+    bmp.close();
+  } catch {
+    return flash('그림 파일을 읽을 수 없습니다.');
+  }
+  const err = ed.insertPictureHere(new Uint8Array(await file.arrayBuffer()), ext, w, hgt, file.name);
+  if (err) flash(err);
+}
+
+export function pickImageFile(ed: Editor, flash: Flash, done: () => void): void {
+  const input = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/bmp', hidden: true });
+  input.addEventListener('change', () => {
+    const f = input.files?.[0];
+    input.remove();
+    if (f) void insertImageFile(ed, flash, f).then(done);
+  });
+  document.body.append(input);
+  input.click();
+}
+
+export async function pictureSizeDialog(ed: Editor, flash: Flash): Promise<void> {
+  const cur = ed.pictureSizeMm();
+  if (!cur) return flash('이 편집기로 넣은 그림이 있는 줄에 커서를 두세요.');
+  const v = await formDialog('그림 크기', [
+    { name: 'w', label: '너비 (mm)', value: String(cur.width), type: 'number', min: 2, max: 1000, step: 0.1 },
+    { name: 'h', label: '높이 (mm, 비우면 비율 유지)', value: '', type: 'number', min: 2, max: 1000, step: 0.1 },
+  ], '바꾸기');
+  if (!v) return;
+  const w = Number(v.w);
+  const hgt = v.h ? Number(v.h) : Math.round(((cur.height * w) / cur.width) * 10) / 10;
+  const err = ed.setPictureSizeMm(w, hgt);
+  if (err) flash(err);
+}
+
 // ── 칸 넣기·지우기 (Alt+Insert / Alt+Delete) ──────────────────
 
 export async function tableAddDialog(ed: Editor, flash: Flash): Promise<void> {
@@ -477,6 +749,15 @@ export const SHORTCUTS: [string, [string, string][]][] = [
     ['Shift+Tab', '커서 자리에 맞춰 내어쓰기 (본문)'],
     ['Alt+Shift+Tab', '내어쓰기 없애기'],
     ['Ctrl+Enter', '쪽 나누기 (본문)'],
+    ['F6', '스타일 고르기'],
+    ['Ctrl+Shift+Insert', '문단 번호 (1. 가. 1) 가) …)'],
+    ['Ctrl+Shift+Delete', '글머리표 (●)'],
+    ['Ctrl+숫자패드 − / +', '한 수준 감소 / 증가'],
+  ]],
+  ['쪽·그림', [
+    ['F7', '편집 용지 (용지 종류·방향·여백)'],
+    ['[쪽 ▾]', '다단·쪽 번호·머리말·꼬리말'],
+    ['그림 붙여넣기 / 끌어 놓기', '그림 넣기 (5MB 까지, 본문 너비에 맞춤)'],
   ]],
   ['편집', [
     ['Ctrl+Z / Ctrl+Y', '실행 취소 / 다시 실행'],

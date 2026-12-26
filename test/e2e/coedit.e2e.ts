@@ -33,6 +33,9 @@ interface E2EEditor {
     paraProps(ref: unknown, idx: number): { alignment: string; lineSpacing: number };
   };
   cellSel: unknown;
+  headerFooter(header: boolean): { text: string; align: string };
+  pageSetup(): { landscape: boolean };
+  headAt(): { hd: string; lv: number };
 }
 interface E2ESheet {
   display(sheet: number, row: number, col: number): { text: string };
@@ -412,7 +415,7 @@ try {
   await tableMenu(garam, '표 넣기…');
   await garam.getByLabel('행 수').fill('2');
   await garam.getByLabel('열 수').fill('4');
-  await garam.getByRole('button', { name: '넣기' }).click();
+  await garam.getByRole('button', { name: '넣기', exact: true }).click();
   await waitFor(async () => (await tablesOf(narae)).length === tablesBefore.length + 1, '새 표가 상대에게 보인다');
   assert.ok((await tablesOf(narae)).some((t) => t.endsWith('2x4(8)')));
   await garam.keyboard.type('새 표');
@@ -461,6 +464,28 @@ try {
   await garam.keyboard.press('Escape');
   await garam.keyboard.press('Control+z');
   await waitFor(async () => !(await bodyTexts(narae)).join('\n').includes('가람님'), '모두 바꾸기 실행 취소 (한 번에)');
+
+  // 문단 번호 (Ctrl+Shift+Insert) · 편집 용지 (F7) · 머리말
+  await clickText(garam, 1, 1);
+  await garam.keyboard.press('Control+Shift+Insert');
+  await waitFor(() => narae.evaluate(() => {
+    const ed = window.__editor!;
+    const hp = ed.hwpPos({ key: 's0', idx: 1, off: 0 })!;
+    return (ed.adapter.paraProps(hp.ref, 1) as unknown as { headType: string }).headType === 'Number';
+  }), '문단 번호가 상대에게');
+  await garam.keyboard.press('Control+z');
+  await garam.keyboard.press('F7');
+  await garam.getByLabel('용지 방향').selectOption({ label: '가로' });
+  await garam.getByRole('button', { name: '바꾸기', exact: true }).click();
+  await waitFor(() => narae.evaluate(() => window.__editor!.pageSetup().landscape), '편집 용지 가로가 상대에게');
+  await garam.getByRole('button', { name: /^쪽: 편집 용지/ }).click();
+  await garam.getByRole('menuitem', { name: '머리말…' }).click();
+  await garam.getByLabel('머리말 글 (줄바꿈으로 여러 줄)').fill('내부 검토용');
+  await garam.getByRole('button', { name: '적용', exact: true }).click();
+  await waitFor(async () => (await narae.evaluate(() => window.__editor!.headerFooter(true).text)) === '내부 검토용', '머리말이 상대에게');
+  await garam.keyboard.press('Control+z');
+  await garam.keyboard.press('Control+z');
+  await waitFor(() => narae.evaluate(() => !window.__editor!.pageSetup().landscape && window.__editor!.headerFooter(true).text === ''), '편집 용지·머리말 실행 취소');
   if (shots) {
     await mkdir(shots, { recursive: true });
     await garam.waitForTimeout(300);
