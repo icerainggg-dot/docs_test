@@ -207,9 +207,18 @@ export interface ParaAttrs {
   sb?: number | null;
   sa?: number | null;
   pb?: boolean | null;
+  /** 문단 머리: 'num' = 문단 번호(1. 가. 1) …), 그 밖에는 글머리표 글자 */
+  hd?: string | null;
+  /** 문단 번호·글머리표 수준 (0~6) */
+  lv?: number | null;
+  /** 스타일 번호 (원본 문서의 스타일 목록) */
+  st?: number | null;
 }
 export type ParaKey = keyof ParaAttrs;
-export const PARA_KEYS: ParaKey[] = ['ind', 'al', 'ls', 'ml', 'mr', 'sb', 'sa', 'pb'];
+export const PARA_KEYS: ParaKey[] = ['ind', 'al', 'ls', 'ml', 'mr', 'sb', 'sa', 'pb', 'hd', 'lv', 'st'];
+/** 고를 수 있는 글머리표 글자 */
+export const BULLETS = ['●', '○', '■', '□', '◆', '◇', '-', '※', '▶', '✓'];
+export const MAX_LEVEL = 6;
 /** 길이 단위: 1pt 당 rHWP 값 */
 export const PARA_UNITS_PER_PT = 200;
 /** 줄 간격 한도 (%) */
@@ -233,13 +242,22 @@ export function validParaAttr(key: ParaKey, v: unknown): boolean {
       return typeof v === 'number' && Number.isInteger(v) && v % 2 === 0 && v >= 0 && v <= INDENT_LIMIT;
     case 'pb':
       return typeof v === 'boolean';
+    case 'hd':
+      return v === 'num' || (typeof v === 'string' && BULLETS.includes(v));
+    case 'lv':
+      return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= MAX_LEVEL;
+    case 'st':
+      return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < 1000;
     default:
       return false;
   }
 }
 
-/** 덧입힌 문단 모양 → rHWP applyParaFormat 속성. 덧입힌 것이 없으면 null. */
-export function paraToProps(attrs: ParaAttrs): Record<string, unknown> | null {
+/**
+ * 덧입힌 문단 모양 → rHWP applyParaFormat 속성. 덧입힌 것이 없으면 null.
+ * 스타일(st)은 따로 입히므로 여기에 넣지 않는다. 문단 머리(hd)는 headId 로 문서 안 번호를 찾는다.
+ */
+export function paraToProps(attrs: ParaAttrs, headId?: (hd: string) => number): Record<string, unknown> | null {
   let out: Record<string, unknown> | null = null;
   const set = (k: string, v: unknown): void => {
     (out ??= {})[k] = v;
@@ -273,10 +291,80 @@ export function paraToProps(attrs: ParaAttrs): Record<string, unknown> | null {
       case 'pb':
         set('pageBreakBefore', v);
         break;
+      case 'hd':
+        if (!headId) break;
+        set('headType', v === 'num' ? 'Number' : 'Bullet');
+        set('numberingId', headId(v as string));
+        set('paraLevel', validParaAttr('lv', attrs.lv) ? attrs.lv : 0);
+        break;
     }
   }
   return out;
 }
+
+// ── 쪽 설정 (구역마다) ──
+
+/** 편집 용지 (HWPUNIT, 1mm = 283.465) */
+export interface PageSetup {
+  width: number;
+  height: number;
+  landscape: boolean;
+  marginLeft: number;
+  marginRight: number;
+  marginTop: number;
+  marginBottom: number;
+  marginHeader: number;
+  marginFooter: number;
+}
+export const PAGE_KEYS: (keyof PageSetup)[] = ['width', 'height', 'landscape', 'marginLeft', 'marginRight', 'marginTop', 'marginBottom', 'marginHeader', 'marginFooter'];
+
+export function validPageSetup(v: unknown): v is PageSetup {
+  if (!v || typeof v !== 'object') return false;
+  const o = v as Record<string, unknown>;
+  return PAGE_KEYS.every((k) => (k === 'landscape' ? typeof o[k] === 'boolean' : typeof o[k] === 'number' && Number.isInteger(o[k]) && (o[k] as number) >= 0 && (o[k] as number) <= 300_000));
+}
+
+/** 쪽 번호: 위치 0 없음, 1~3 위 왼쪽·가운데·오른쪽, 4~6 아래 왼쪽·가운데·오른쪽, 7·8 바깥쪽 위·아래 */
+export interface PageNumber {
+  pos: number;
+  dash: boolean;
+}
+export const validPageNumber = (v: unknown): v is PageNumber =>
+  !!v && typeof v === 'object' && Number.isInteger((v as PageNumber).pos) && (v as PageNumber).pos >= 0 && (v as PageNumber).pos <= 10 && typeof (v as PageNumber).dash === 'boolean';
+
+/** 머리말·꼬리말: 글(줄바꿈으로 문단 나눔)과 정렬 */
+export interface HeaderFooter {
+  text: string;
+  align: Align;
+}
+export const HF_TEXT_MAX = 500;
+export const validHeaderFooter = (v: unknown): v is HeaderFooter =>
+  !!v && typeof v === 'object' && typeof (v as HeaderFooter).text === 'string' && (v as HeaderFooter).text.length <= HF_TEXT_MAX && ALIGNS.includes((v as HeaderFooter).align);
+
+/** 표 칸 테두리 (네 변 모두) */
+export const BORDER_STYLES = ['solid', 'thick', 'double', 'dotted', 'dashed', 'none'] as const;
+export type BorderStyle = (typeof BORDER_STYLES)[number];
+/** 테두리 모양 → rHWP 선 { type, width } (type: 0 없음 1 실선 2 긴 점선 3 점선 8 이중선, width: 0.1mm 단계 번호) */
+export function borderLine(b: BorderStyle): { type: number; width: number; color: string } {
+  switch (b) {
+    case 'thick':
+      return { type: 1, width: 5, color: '#000000' };
+    case 'double':
+      return { type: 8, width: 3, color: '#000000' };
+    case 'dotted':
+      return { type: 3, width: 1, color: '#000000' };
+    case 'dashed':
+      return { type: 2, width: 1, color: '#000000' };
+    case 'none':
+      return { type: 0, width: 0, color: '#000000' };
+    default:
+      return { type: 1, width: 1, color: '#000000' };
+  }
+}
+
+/** 그림 확장자 */
+export const PIC_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'bmp'];
+export const PIC_MAX_BYTES = 5 * 1024 * 1024;
 
 /** rHWP 가 돌려주는 문단 모양 (길이는 화면 px) */
 export interface ParaProps {
@@ -483,15 +571,136 @@ export class HwpAdapter {
     else this.doc.applyParaFormatInCellByPath(ref.sec, ref.parent, this.path(ref, i), json);
   }
 
+  /** 문단의 스타일 번호 */
+  styleId(ref: ListRef, i: number): number {
+    const raw = isBody(ref) ? this.doc.getStyleAt(ref.sec, i) : this.doc.getCellStyleAt(ref.sec, ref.parent, ref.ctrl, ref.cell, i);
+    return parse<{ id: number }>(raw).id;
+  }
+
+  /** 문단에 스타일을 입힌다 (문단 모양만 바뀌고 글자 모양은 그대로) */
+  applyStyle(ref: ListRef, i: number, id: number): void {
+    if (isBody(ref)) this.doc.applyStyle(ref.sec, i, id);
+    else this.doc.applyCellStyle(ref.sec, ref.parent, ref.ctrl, ref.cell, i, id);
+  }
+
+  styles(): { id: number; name: string; type: number; paraShapeId: number; charShapeId: number }[] {
+    return parse(this.doc.getStyleList());
+  }
+
+  private readonly heads = new Map<string, number>();
+  /** 문단 번호('num')·글머리표(글자)의 문서 안 번호. 없으면 만든다. */
+  headId(hd: string): number {
+    let id = this.heads.get(hd);
+    if (id === undefined) {
+      id = hd === 'num' ? this.doc.ensureDefaultNumbering() : this.doc.ensureDefaultBullet(hd);
+      this.heads.set(hd, id);
+    }
+    return id;
+  }
+
+  // ── 쪽 설정 ──
+
+  pageSetup(sec: number): PageSetup {
+    return parse<PageSetup>(this.doc.getPageDef(sec));
+  }
+
+  setPageSetup(sec: number, p: PageSetup): void {
+    const out: Record<string, unknown> = {};
+    for (const k of PAGE_KEYS) out[k] = p[k];
+    this.doc.setPageDef(sec, JSON.stringify(out));
+  }
+
+  columns(sec: number): number {
+    return parse<{ columnCount: number }>(this.doc.getColumnDef(sec)).columnCount || 1;
+  }
+
+  setColumns(sec: number, n: number): void {
+    this.doc.setColumnDef(sec, n, 0, 1, n > 1 ? 1134 : 0);
+  }
+
+  pageNumber(sec: number): PageNumber {
+    const r = parse<{ exists: boolean; position?: number; dash?: boolean }>(this.doc.getPageNumberPosition(sec));
+    return r.exists ? { pos: r.position ?? 0, dash: !!r.dash } : { pos: 0, dash: false };
+  }
+
+  setPageNumber(sec: number, p: PageNumber): void {
+    // 없애기도 위치 0 으로 한다 (컨트롤을 지우면 같은 문단의 표 번호가 밀릴 수 있다)
+    this.doc.setPageNumberPosition(sec, p.pos, 0, p.dash);
+  }
+
+  headerFooter(sec: number, header: boolean): (HeaderFooter & { exists: true }) | { exists: false } {
+    const r = parse<{ exists: boolean; text?: string }>(this.doc.getHeaderFooter(sec, header, 0));
+    if (!r.exists) return { exists: false };
+    let align: Align = 'justify';
+    try {
+      align = parse<{ alignment: Align }>(this.doc.getParaPropertiesInHf(sec, header, 0, 0)).alignment;
+    } catch {
+      /* 기본 정렬 */
+    }
+    return { exists: true, text: r.text ?? '', align };
+  }
+
+  /** 머리말·꼬리말 글을 바꾼다 (없으면 만든다). 원래 글자 모양은 첫 문단 것을 따른다. */
+  setHeaderFooter(sec: number, header: boolean, hf: HeaderFooter): void {
+    let cur = parse<{ exists: boolean; paraCount?: number; text?: string }>(this.doc.getHeaderFooter(sec, header, 0));
+    if (!cur.exists) {
+      this.doc.createHeaderFooter(sec, header, 0);
+      cur = parse(this.doc.getHeaderFooter(sec, header, 0));
+    }
+    for (let n = cur.paraCount ?? 1; n > 1; n--) this.doc.mergeParagraphInHeaderFooter(sec, header, 0, 1);
+    const len = parse<{ charCount: number }>(this.doc.getHeaderFooterParaInfo(sec, header, 0, 0)).charCount;
+    if (len) this.doc.deleteTextInHeaderFooter(sec, header, 0, 0, 0, len);
+    const lines = hf.text.replace(/\r/g, '').split('\n');
+    lines.forEach((line, i) => {
+      if (i > 0) this.doc.splitParagraphInHeaderFooter(sec, header, 0, i - 1, lines[i - 1]!.length);
+      if (line) this.doc.insertTextInHeaderFooter(sec, header, 0, i, 0, line);
+    });
+    for (let i = 0; i < lines.length; i++) this.doc.applyParaFormatInHf(sec, header, 0, i, JSON.stringify({ alignment: hf.align }));
+  }
+
+  /** 새로 만든 머리말·꼬리말을 없앤다 */
+  deleteHeaderFooter(sec: number, header: boolean): void {
+    this.doc.deleteHeaderFooter(sec, header, 0);
+  }
+
+  // ── 그림 ──
+
+  /** 본문 문단의 글자 처음에 글자처럼 다루는 그림을 넣는다 (크기 HWPUNIT) */
+  insertPicture(sec: number, para: number, data: Uint8Array, width: number, height: number, naturalW: number, naturalH: number, ext: string, desc: string): void {
+    const r = parse<{ controlIdx: number }>(this.doc.insertPicture(sec, para, 0, '', data, width, height, naturalW, naturalH, ext, desc));
+    this.doc.setPictureProperties(sec, para, r.controlIdx, JSON.stringify({ treatAsChar: true }));
+  }
+
+  pictureSize(sec: number, para: number, ctrl: number): { width: number; height: number } | null {
+    try {
+      return parse<{ width: number; height: number }>(this.doc.getPictureProperties(sec, para, ctrl));
+    } catch {
+      return null;
+    }
+  }
+
+  setPictureSize(sec: number, para: number, ctrl: number, width: number, height: number): void {
+    this.doc.setPictureProperties(sec, para, ctrl, JSON.stringify({ width, height }));
+  }
+
+  deletePicture(sec: number, para: number, ctrl: number): void {
+    this.doc.deletePictureControl(sec, para, ctrl);
+  }
+
   /** 칸의 테두리·배경 번호 */
   cellBorderFill(sec: number, para: number, ctrl: number, cell: number): number {
     return parse<{ borderFillId: number }>(this.doc.getCellProperties(sec, para, ctrl, cell)).borderFillId;
   }
 
-  /** 칸 배경색을 칠한다 (#rrggbb, 'none' = 배경 없음) */
-  fillCell(sec: number, para: number, ctrl: number, cell: number, color: string): void {
-    const props = color === 'none' ? { fillType: 'none' } : { fillType: 'solid', fillColor: color };
-    this.doc.setCellProperties(sec, para, ctrl, cell, JSON.stringify(props));
+  /** 칸 배경색(#rrggbb, 'none' = 배경 없음)과 테두리를 칠한다 */
+  styleCell(sec: number, para: number, ctrl: number, cell: number, fill: string | undefined, border: BorderStyle | undefined): void {
+    const props: Record<string, unknown> = {};
+    if (fill) Object.assign(props, fill === 'none' ? { fillType: 'none' } : { fillType: 'solid', fillColor: fill });
+    if (border) {
+      const line = borderLine(border);
+      Object.assign(props, { borderLeft: line, borderRight: line, borderTop: line, borderBottom: line });
+    }
+    if (Object.keys(props).length) this.doc.setCellProperties(sec, para, ctrl, cell, JSON.stringify(props));
   }
 
   /** 칸의 테두리·배경 번호를 그대로 되돌린다 */

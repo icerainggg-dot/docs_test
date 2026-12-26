@@ -35,8 +35,8 @@
 import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { HwpAdapter, bodyRef, cellRef } from './hwp-adapter.ts';
-import { PARA_KEYS, validParaAttr } from './hwp-adapter.ts';
-import type { ListRef, ShapeRun, TextAttrs, ParaAttrs } from './hwp-adapter.ts';
+import { PARA_KEYS, validParaAttr, BORDER_STYLES } from './hwp-adapter.ts';
+import type { ListRef, ShapeRun, TextAttrs, ParaAttrs, BorderStyle } from './hwp-adapter.ts';
 
 export const LISTS = 'lists';
 export const TABLES = 'tables';
@@ -143,10 +143,36 @@ export function emptyCellList(key: string): ParaList {
 }
 
 export const getLists = (ydoc: Y.Doc): Lists => ydoc.getMap<ParaList>(LISTS);
+
+// 구역 설정: "page|<구역>" 편집 용지, "col|<구역>" 다단 수, "pnum|<구역>" 쪽 번호,
+// "hdr|<구역>" / "ftr|<구역>" 머리말·꼬리말. 값은 JSON 이 아닌 일반 객체·수 (hwp-adapter 의 valid* 로 거른다)
+export const SETTINGS = 'settings';
+/** collectChanges 가 구역 설정이 바뀌었음을 알리는 열쇠 */
+export const SETTINGS_KEY = '@settings';
+export type SettingKind = 'page' | 'col' | 'pnum' | 'hdr' | 'ftr';
+export const settingKey = (kind: SettingKind, sec: number): string => `${kind}|${sec}`;
+export const getSettings = (ydoc: Y.Doc): Y.Map<unknown> => ydoc.getMap<unknown>(SETTINGS);
+
+// 그림: "g|<그림을 품은 본문 문단 id>|0" → Y.Map { data: Uint8Array, ext, w, h (HWPUNIT), nw, nh (원본 px), desc }
+export const PICS = 'pics';
+export type PicYMap = Y.Map<unknown>;
+export const getPics = (ydoc: Y.Doc): Y.Map<PicYMap> => ydoc.getMap<PicYMap>(PICS);
+export const picKey = (ownerId: string): string => `g|${ownerId}|0`;
+export const parsePicKey = (key: string): { ownerId: string; ctrl: number } => {
+  const [, ownerId = '', ctrl = '0'] = key.split('|');
+  return { ownerId, ctrl: Number(ctrl) };
+};
 export const getTables = (ydoc: Y.Doc): Tables => ydoc.getMap<TableYMap>(TABLES);
 
 export const tableArr = (t: TableYMap, name: 'rows' | 'cols'): Y.Array<string> | undefined => t.get(name) as Y.Array<string> | undefined;
-export const tableMap = <V>(t: TableYMap, name: 'merges' | 'widths' | 'heights' | 'fills'): Y.Map<V> | undefined => t.get(name) as Y.Map<V> | undefined;
+export const tableMap = <V>(t: TableYMap, name: 'merges' | 'widths' | 'heights' | 'fills' | 'borders'): Y.Map<V> | undefined => t.get(name) as Y.Map<V> | undefined;
+
+/** 덧입힌 칸 테두리 ("행id|열id" → 테두리 모양) */
+export function tableBorders(t: TableYMap): Map<string, BorderStyle> {
+  const out = new Map<string, BorderStyle>();
+  for (const [k, v] of tableMap<unknown>(t, 'borders') ?? []) if (typeof v === 'string' && (BORDER_STYLES as readonly string[]).includes(v)) out.set(k, v as BorderStyle);
+  return out;
+}
 
 /** 덧입힌 칸 배경색 ("행id|열id" → #rrggbb 또는 'none') */
 export function tableFills(t: TableYMap): Map<string, string> {

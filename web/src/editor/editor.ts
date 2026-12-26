@@ -5,12 +5,15 @@ import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { Reconciler, collectChanges } from '../../../src/shared/reconciler.ts';
 import type { Changes } from '../../../src/shared/reconciler.ts';
+import { getSettings, getPics, picKey, settingKey } from '../../../src/shared/model.ts';
+import type { PicYMap, SettingKind } from '../../../src/shared/model.ts';
 import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, paraAttrs, parseKey, tableKey, cellKey, tableRows, tableCols, emptyCellList } from '../../../src/shared/model.ts';
 import type { Tables } from '../../../src/shared/model.ts';
 import * as tops from '../../../src/shared/table-ops.ts';
 import type { Lists, ParaList } from '../../../src/shared/model.ts';
 import { validOverlay, validParaAttr, FONT_SIZE_MIN, FONT_SIZE_MAX, SPACING_MIN, SPACING_MAX, RATIO_MIN, RATIO_MAX, INDENT_LIMIT, indentFromPx, OVERLAY_KEYS, PARA_KEYS, PARA_UNITS_PER_PT, LINE_SPACING_MIN, LINE_SPACING_MAX } from '../../../src/shared/hwp-adapter.ts';
-import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef, ParaAttrs, ParaKey, Align } from '../../../src/shared/hwp-adapter.ts';
+import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef, ParaAttrs, ParaKey, Align, PageSetup, PageNumber, HeaderFooter, BorderStyle } from '../../../src/shared/hwp-adapter.ts';
+import { validPageSetup, validPageNumber, validHeaderFooter, BULLETS, MAX_LEVEL, PIC_EXTS, PIC_MAX_BYTES, BORDER_STYLES } from '../../../src/shared/hwp-adapter.ts';
 import type { DeltaInsert } from '../../../src/shared/model.ts';
 import * as ops from '../../../src/shared/ops.ts';
 
@@ -142,6 +145,8 @@ export class Editor {
   readonly awareness: AwarenessLike;
   readonly lists: Lists;
   readonly tables: Tables;
+  readonly settings: Y.Map<unknown>;
+  readonly pics: Y.Map<PicYMap>;
   readonly rec: Reconciler;
   readonly adapter: HwpAdapter;
   readonly undoManager: Y.UndoManager;
@@ -184,11 +189,15 @@ export class Editor {
     this.rec.syncAll();
     this.adapter = this.rec.adapter;
 
-    this.undoManager = new Y.UndoManager([this.lists, this.tables], { trackedOrigins: new Set([LOCAL]), captureTimeout: 600 });
+    this.settings = getSettings(ydoc);
+    this.pics = getPics(ydoc);
+    this.undoManager = new Y.UndoManager([this.lists, this.tables, this.settings, this.pics], { trackedOrigins: new Set([LOCAL]), captureTimeout: 600 });
 
     this.onDeep = (events, tr) => this.handleChanges(events, tr);
     this.lists.observeDeep(this.onDeep);
     this.tables.observeDeep(this.onDeep);
+    this.settings.observeDeep(this.onDeep);
+    this.pics.observeDeep(this.onDeep);
     this.onAwareness = () => this.emit('awareness');
     awareness.on('change', this.onAwareness);
     awareness.setLocalStateField('user', user);
@@ -199,6 +208,8 @@ export class Editor {
   destroy(): void {
     this.lists.unobserveDeep(this.onDeep);
     this.tables.unobserveDeep(this.onDeep);
+    this.settings.unobserveDeep(this.onDeep);
+    this.pics.unobserveDeep(this.onDeep);
     this.awareness.off('change', this.onAwareness);
     this.undoManager.destroy();
     if (this.deferTimer) clearTimeout(this.deferTimer);
@@ -1851,6 +1862,269 @@ export class Editor {
       .filter((c) => c.row >= cs.r1 && c.row <= cs.r2 && c.col >= cs.c1 && c.col <= cs.c2)
       .map((c): [string, string] => [rows[c.row]!, cols[c.col]!]);
     this.ydoc.transact(() => tops.setCellFill(this.ydoc, cs.tkey, cells, color === null ? null : color.toLowerCase()), LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  // ── 스타일·문단 번호 ────────────────────────────────────────
+
+  /** 문단 스타일 목록 (원본 문서의 것) */
+  paraStyles(): { id: number; name: string }[] {
+    try {
+      return this.adapter.styles().filter((x) => x.type === 0).map((x) => ({ id: x.id, name: x.name }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** 커서 문단의 스타일 번호 */
+  styleAt(): number {
+    const [key, idx] = this.paraTargets()[0] ?? [this.selection().head.key, this.selection().head.idx];
+    const hp = this.hwpPos({ key, idx, off: 0 });
+    try {
+      return hp ? this.adapter.styleId(hp.ref, hp.idx) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 스타일 입히기 (한/글처럼 문단 모양과 글자 모양이 스타일 것으로 바뀐다).
+   * 덧입힌 문단 모양·글자 모양은 지운다.
+   */
+  applyParaStyle(id: number): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const style = this.adapter.styles().find((x) => x.id === id && x.type === 0);
+    if (!style) return this.fail('없는 스타일입니다.');
+    const clearPara: ParaAttrs = { st: id };
+    for (const k of PARA_KEYS) if (k !== 'st' && k !== 'pb') (clearPara as Record<string, unknown>)[k] = null;
+    const clearChar: TextAttrs = { cs: style.charShapeId };
+    for (const k of OVERLAY_KEYS) clearChar[k] = null;
+    const targets = this.paraTargets();
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      for (const [key, idx] of targets) {
+        const list = this.list(key);
+        ops.setParaAttrs(list, idx, clearPara);
+        const len = this.textLen(key, idx);
+        if (len) ops.formatRange(list, idx, 0, idx, len, clearChar);
+      }
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say(`스타일: ${style.name}`);
+    return null;
+  }
+
+  /** 커서 문단의 문단 머리 ('num', 글머리표 글자, 없으면 '')와 수준 */
+  headAt(): { hd: string; lv: number } {
+    const [key, idx] = this.paraTargets()[0] ?? [this.selection().head.key, this.selection().head.idx];
+    const p = this.list(key).get(idx);
+    const a = p ? paraAttrs(p) : {};
+    return { hd: a.hd ?? '', lv: a.lv ?? 0 };
+  }
+
+  /** 문단 번호(Ctrl+Shift+Insert)·글머리표(Ctrl+Shift+Delete) 켬·끔 */
+  toggleHead(hd: string): string | null {
+    if (hd !== 'num' && !BULLETS.includes(hd)) return this.fail('없는 글머리표입니다.');
+    const on = this.paraTargets().every(([key, idx]) => {
+      const p = this.list(key).get(idx);
+      return p && paraAttrs(p).hd === hd;
+    });
+    const r = this.setParaAttrs({ hd: on ? null : hd });
+    if (!r) this.say(on ? (hd === 'num' ? '문단 번호 없앰' : '글머리표 없앰') : hd === 'num' ? '문단 번호 (1. 가. 1) 가) …)' : `글머리표 ${hd}`);
+    return r;
+  }
+
+  /** 문단 번호·글머리표 수준 (한 수준 증가 +1 / 감소 -1) */
+  stepLevel(d: 1 | -1): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const targets = this.paraTargets().filter(([key, idx]) => {
+      const p = this.list(key).get(idx);
+      return p && paraAttrs(p).hd;
+    });
+    if (!targets.length) return this.fail('문단 번호나 글머리표가 있는 문단에서 쓰세요.');
+    this.undoManager.stopCapturing();
+    let last = 0;
+    this.transact(() => {
+      for (const [key, idx] of targets) {
+        const p = this.list(key).get(idx)!;
+        last = Math.max(0, Math.min(MAX_LEVEL, (paraAttrs(p).lv ?? 0) + d));
+        ops.setParaAttrs(this.list(key), idx, { lv: last || null });
+      }
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say(`${last + 1} 수준`);
+    return null;
+  }
+
+  // ── 쪽 (편집 용지·다단·쪽 번호·머리말·꼬리말) ──────────────
+
+  /** 커서가 있는 구역 */
+  sectionAt(): number {
+    const { head } = this.selection();
+    const k = parseKey(head.key);
+    if (k.type === 'body') return k.sec;
+    return this.rec.ref(head.key)?.sec ?? 0;
+  }
+
+  private setSetting(kind: SettingKind, value: unknown): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const key = settingKey(kind, this.sectionAt());
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      if (value === null) this.settings.delete(key);
+      else this.settings.set(key, value);
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  pageSetup(): PageSetup {
+    return this.adapter.pageSetup(this.sectionAt());
+  }
+
+  /** 편집 용지 (F7) */
+  setPageSetup(p: PageSetup): string | null {
+    if (!validPageSetup(p)) return this.fail('용지 값이 올바르지 않습니다.');
+    const w = p.landscape ? p.height : p.width;
+    const h = p.landscape ? p.width : p.height;
+    if (p.marginLeft + p.marginRight >= w - 2835 || p.marginTop + p.marginBottom + p.marginHeader + p.marginFooter >= h - 2835) return this.fail('여백이 너무 커서 본문이 들어갈 자리가 없습니다.');
+    return this.setSetting('page', p);
+  }
+
+  columns(): number {
+    return this.adapter.columns(this.sectionAt());
+  }
+
+  setColumns(n: number): string | null {
+    if (![1, 2, 3].includes(n)) return this.fail('다단은 1~3단으로 정하세요.');
+    return this.setSetting('col', n);
+  }
+
+  pageNumber(): PageNumber {
+    return this.adapter.pageNumber(this.sectionAt());
+  }
+
+  setPageNumber(p: PageNumber): string | null {
+    if (!validPageNumber(p)) return this.fail('쪽 번호 값이 올바르지 않습니다.');
+    return this.setSetting('pnum', p);
+  }
+
+  headerFooter(header: boolean): HeaderFooter {
+    const hf = this.adapter.headerFooter(this.sectionAt(), header);
+    return hf.exists ? { text: hf.text, align: hf.align } : { text: '', align: 'center' };
+  }
+
+  /** 머리말·꼬리말. 글을 비우면 없앤다(원래 있던 것은 빈 글로). */
+  setHeaderFooter(header: boolean, hf: HeaderFooter): string | null {
+    if (!validHeaderFooter(hf)) return this.fail('머리말·꼬리말은 500자까지 쓸 수 있습니다.');
+    const kind: SettingKind = header ? 'hdr' : 'ftr';
+    if (!hf.text.trim()) {
+      const original = this.rec.originalSetting(settingKey(kind, this.sectionAt()), () => this.adapter.headerFooter(this.sectionAt(), header)) as { exists: boolean };
+      if (!original.exists) return this.setSetting(kind, null);
+    }
+    return this.setSetting(kind, hf);
+  }
+
+  // ── 그림 ────────────────────────────────────────────────────
+
+  /** 본문 너비 (HWPUNIT) */
+  private bodyWidth(): number {
+    const p = this.pageSetup();
+    return (p.landscape ? p.height : p.width) - p.marginLeft - p.marginRight;
+  }
+
+  /** 커서 문단 뒤에 그림을 넣는다 (글자처럼 다루는 그림, 본문 너비에 맞춰 줄임) */
+  insertPictureHere(data: Uint8Array, ext: string, naturalW: number, naturalH: number, desc = ''): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    ext = ext.toLowerCase().replace(/^\./, '');
+    if (!PIC_EXTS.includes(ext)) return this.fail('PNG·JPG·GIF·BMP 그림만 넣을 수 있습니다.');
+    if (data.byteLength > PIC_MAX_BYTES) return this.fail('그림은 5MB 까지 넣을 수 있습니다.');
+    const { head } = this.selection();
+    if (!isBodyKey(head.key)) return this.fail('그림은 본문에 넣을 수 있습니다 (표 칸 밖에 커서를 두세요).');
+    const nw = Math.max(1, Math.round(naturalW));
+    const nh = Math.max(1, Math.round(naturalH));
+    let w = nw * 75; // 96dpi 픽셀 → HWPUNIT
+    let h = nh * 75;
+    const max = this.bodyWidth();
+    if (w > max) {
+      h = Math.round((h * max) / w);
+      w = max;
+    }
+    this.undoManager.stopCapturing();
+    this.ydoc.transact(() => tops.insertPicture(this.ydoc, this.list(head.key), head.idx, { data, ext, w, h, nw, nh, desc }), LOCAL);
+    this.undoManager.stopCapturing();
+    this.setCaret({ key: head.key, idx: head.idx + 1, off: 0 });
+    this.say('그림을 넣었습니다.');
+    return null;
+  }
+
+  /** 커서 문단이 품은 (이 편집기로 넣은) 그림의 열쇠 */
+  pictureAtCaret(): string | null {
+    const { head } = this.selection();
+    if (!isBodyKey(head.key)) return null;
+    const p = this.list(head.key).get(head.idx);
+    const key = p ? picKey(paraId(p)) : '';
+    return key && this.pics.has(key) ? key : null;
+  }
+
+  /** 그림 크기 (mm) */
+  pictureSizeMm(): { width: number; height: number } | null {
+    const key = this.pictureAtCaret();
+    const pic = key ? this.pics.get(key) : undefined;
+    if (!pic) return null;
+    const mm = (v: unknown): number => Math.round(((Number(v) || 0) / 283.465) * 10) / 10;
+    return { width: mm(pic.get('w')), height: mm(pic.get('h')) };
+  }
+
+  setPictureSizeMm(width: number, height: number): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const key = this.pictureAtCaret();
+    const pic = key ? this.pics.get(key) : undefined;
+    if (!pic) return this.fail('그림이 있는 줄에 커서를 두세요.');
+    if (!(width >= 2 && width <= 1000 && height >= 2 && height <= 1000)) return this.fail('크기는 2~1000mm 로 정하세요.');
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      pic.set('w', Math.round(width * 283.465));
+      pic.set('h', Math.round(height * 283.465));
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  deletePictureAtCaret(): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const key = this.pictureAtCaret();
+    if (!key) return this.fail('이 편집기로 넣은 그림이 있는 줄에 커서를 두세요.');
+    this.undoManager.stopCapturing();
+    this.transact(() => this.pics.delete(key));
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say('그림을 지웠습니다.');
+    return null;
+  }
+
+  // ── 표 칸 테두리 ────────────────────────────────────────────
+
+  /** 칸 테두리 (블록 또는 커서 칸, 네 변 모두). null = 원래대로 */
+  borderCells(style: BorderStyle | null): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const tc = this.tableContext();
+    if (!tc) return '표 칸 안에 커서를 두세요.';
+    if (style !== null && !BORDER_STYLES.includes(style)) return '테두리 모양이 올바르지 않습니다.';
+    const cs = this.cellSel ?? { tkey: tc.tkey, r1: tc.row, c1: tc.col, r2: tc.row, c2: tc.col };
+    const t = this.tables.get(cs.tkey)!;
+    const rows = tableRows(t);
+    const cols = tableCols(t);
+    const cells = this.tableCells()
+      .filter((c) => c.row >= cs.r1 && c.row <= cs.r2 && c.col >= cs.c1 && c.col <= cs.c2)
+      .map((c): [string, string] => [rows[c.row]!, cols[c.col]!]);
+    this.ydoc.transact(() => tops.setCellBorder(this.ydoc, cs.tkey, cells, style), LOCAL);
     this.undoManager.stopCapturing();
     this.emit('selection');
     return null;

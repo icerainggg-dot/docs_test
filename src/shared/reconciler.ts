@@ -13,9 +13,9 @@
 
 import type * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
-import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS, paraToProps } from './hwp-adapter.ts';
-import type { ListRef, TextAttrs } from './hwp-adapter.ts';
-import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, tableFills, mergeKey, paraId, paraText, paraCs, paraAttrs, textDelta } from './model.ts';
+import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS, paraToProps, validPageSetup, validPageNumber, validHeaderFooter, PIC_EXTS } from './hwp-adapter.ts';
+import type { ListRef, TextAttrs, BorderStyle, PageSetup, PageNumber, HeaderFooter } from './hwp-adapter.ts';
+import { getLists, getTables, getSettings, getPics, parsePicKey, SETTINGS_KEY, settingKey, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, tableFills, tableBorders, mergeKey, paraId, paraText, paraCs, paraAttrs, textDelta } from './model.ts';
 import type { DeltaInsert, Lists, Para, Tables } from './model.ts';
 
 /** listKey → 바뀐 문단 id 들 (null 이면 리스트 전체) */
@@ -55,7 +55,12 @@ interface Mirror {
   pf?: Map<string, string>;
   /** 처음 문단 모양을 덧입히기 전의 문단 모양 번호 (덧입힌 값이 없어지면 되돌린다) */
   ps0?: Map<string, number>;
+  /** 처음 문단 모양을 덧입히기 전의 스타일 번호 */
+  st0?: Map<string, number>;
 }
+
+/** 칸이 다른 문단·표·그림이 아닌 리스트 열쇠인지 */
+const isSpecialKey = (k: string): boolean => k.startsWith('t|') || k.startsWith('g|') || k === SETTINGS_KEY;
 
 export type Diff =
   | { key: string; error: string }
@@ -124,8 +129,13 @@ export class Reconciler {
   /** tableKey → rHWP 표의 현재 행·열 id 순서 */
   readonly tableMirror = new Map<string, TableMirror>();
   readonly warnings: string[] = [];
-  /** tableKey → (칸 열쇠 → 덧입힌 배경색 / 원래 테두리·배경 번호) */
+  /** tableKey → (칸 열쇠 → 덧입힌 배경색·테두리 / 원래 테두리·배경 번호) */
   private readonly fillMirror = new Map<string, { applied: Map<string, string>; base: Map<string, number> }>();
+  /** 그림 열쇠 → 입힌 크기 "w,h" */
+  private readonly picMirror = new Map<string, string>();
+  /** 구역 설정 열쇠 → 입힌 값(JSON) / 처음 값 */
+  private readonly settingMirror = new Map<string, string>();
+  private readonly settingBase = new Map<string, unknown>();
   /** tableKey → ("행,열" → 칸 번호). 표 구조가 바뀌면 지운다. */
   private readonly cellIndex = new Map<string, Map<string, number>>();
 
@@ -237,6 +247,9 @@ export class Reconciler {
     for (const key of this.lists.keys()) changes.set(key, null);
     // Y 에서 지워졌지만 원본에는 있는 칸도 살핀다 (빈 칸으로 맞춘다).
     for (const key of this.mirror.keys()) changes.set(key, null);
+    for (const key of getPics(this.ydoc).keys()) changes.set(key, null);
+    for (const key of this.picMirror.keys()) changes.set(key, null);
+    changes.set(SETTINGS_KEY, null);
     this.sync(changes);
   }
 
@@ -251,8 +264,94 @@ export class Reconciler {
     for (const key of [...changes.keys()].filter((k) => k.startsWith('t|'))) {
       if (this.syncTable(key, changes)) touched = true;
     }
-    for (const key of [...changes.keys()].filter((k) => !isBodyKey(k) && !k.startsWith('t|'))) {
+    for (const key of [...changes.keys()].filter((k) => k.startsWith('g|'))) {
+      if (this.syncPicture(key)) touched = true;
+    }
+    if (changes.has(SETTINGS_KEY) && this.syncSettings()) touched = true;
+    for (const key of [...changes.keys()].filter((k) => !isBodyKey(k) && !isSpecialKey(k))) {
       if (this.syncList(key, changes.get(key) ?? null)) touched = true;
+    }
+    return touched;
+  }
+
+  /** 그림을 Y 상태와 같게 (넣기·크기·지우기). 그림은 품은 문단의 첫 컨트롤이다. */
+  private syncPicture(key: string): boolean {
+    const pic = getPics(this.ydoc).get(key);
+    const { ownerId, ctrl } = parsePicKey(key);
+    const at = this.ownerPos(ownerId);
+    const a = this.adapter;
+    const have = this.picMirror.get(key);
+    if (!pic) {
+      if (have === undefined) return false;
+      this.picMirror.delete(key);
+      if (at && a.pictureSize(at.sec, at.idx, ctrl)) a.deletePicture(at.sec, at.idx, ctrl);
+      return true;
+    }
+    if (!at) return false;
+    const data = pic.get('data');
+    const ext = String(pic.get('ext') ?? '').toLowerCase();
+    const num = (k: string): number => (typeof pic.get(k) === 'number' ? Math.round(pic.get(k) as number) : 0);
+    const w = num('w');
+    const h = num('h');
+    if (!(data instanceof Uint8Array) || !PIC_EXTS.includes(ext) || w <= 0 || h <= 0) {
+      this.warnings.push(`그림 정보가 올바르지 않음: ${key}`);
+      return false;
+    }
+    const want = `${w},${h}`;
+    if (have === want) return false;
+    if (have === undefined) {
+      if (a.controlCount(bodyRef(at.sec), at.idx) > 0) return false; // 이미 다른 개체가 있다
+      a.insertPicture(at.sec, at.idx, data, w, h, Math.max(1, num('nw')), Math.max(1, num('nh')), ext === 'jpeg' ? 'jpg' : ext, String(pic.get('desc') ?? ''));
+    } else a.setPictureSize(at.sec, at.idx, ctrl, w, h);
+    this.picMirror.set(key, want);
+    return true;
+  }
+
+  /** 구역 설정의 처음 값 (아직 고친 적 없으면 지금 값을 읽는다) */
+  originalSetting(key: string, read: () => unknown): unknown {
+    return this.settingBase.has(key) ? this.settingBase.get(key) : read();
+  }
+
+  /** 구역 설정(편집 용지·다단·쪽 번호·머리말·꼬리말)을 Y 상태와 같게. 처음 값을 기억해 두었다가 설정이 없어지면 되돌린다. */
+  private syncSettings(): boolean {
+    const settings = getSettings(this.ydoc);
+    const a = this.adapter;
+    let touched = false;
+    for (let sec = 0; sec < a.sectionCount(); sec++) {
+      const apply = <T>(key: string, valid: (v: unknown) => v is T, read: () => unknown, write: (v: T) => void, restore?: (base: unknown) => void): void => {
+        const raw = settings.get(key);
+        const v = valid(raw) ? raw : undefined;
+        const want = v === undefined ? '' : JSON.stringify(v);
+        if ((this.settingMirror.get(key) ?? '') === want) return;
+        if (!this.settingBase.has(key)) this.settingBase.set(key, read());
+        try {
+          if (v !== undefined) write(v);
+          else if (restore) restore(this.settingBase.get(key));
+          else write(this.settingBase.get(key) as T);
+        } catch (e) {
+          this.warnings.push(`${key} 설정을 입히지 못함: ${String(e)}`);
+          return;
+        }
+        if (want) this.settingMirror.set(key, want);
+        else this.settingMirror.delete(key);
+        touched = true;
+      };
+      apply<PageSetup>(settingKey('page', sec), validPageSetup, () => a.pageSetup(sec), (v) => a.setPageSetup(sec, v));
+      apply<number>(settingKey('col', sec), (v): v is number => v === 1 || v === 2 || v === 3, () => a.columns(sec), (v) => a.setColumns(sec, v));
+      apply<PageNumber>(settingKey('pnum', sec), validPageNumber, () => a.pageNumber(sec), (v) => a.setPageNumber(sec, v));
+      for (const header of [true, false]) {
+        apply<HeaderFooter>(
+          settingKey(header ? 'hdr' : 'ftr', sec),
+          validHeaderFooter,
+          () => a.headerFooter(sec, header),
+          (v) => a.setHeaderFooter(sec, header, v),
+          (base) => {
+            const b = base as ReturnType<HwpAdapter['headerFooter']>;
+            if (b.exists) a.setHeaderFooter(sec, header, { text: b.text, align: b.align });
+            else if (a.headerFooter(sec, header).exists) a.deleteHeaderFooter(sec, header);
+          },
+        );
+      }
     }
     return touched;
   }
@@ -422,15 +521,17 @@ export class Reconciler {
       }
     }
 
-    // 칸 배경색
-    for (const [rc, color] of tableFills(ty)) {
+    // 칸 배경색·테두리
+    const fills = tableFills(ty);
+    const borders = tableBorders(ty);
+    for (const rc of new Set([...fills.keys(), ...borders.keys()])) {
       const [r = '', c = ''] = rc.split('|');
       const key = cellKey(ownerId, ctrl, r, c);
       const ref = this.ref(key);
       if (!ref || mergeKey(r, c) !== rc) continue;
       if (!fm.base.has(key)) fm.base.set(key, a.cellBorderFill(at.sec, at.idx, ctrl, ref.cell));
-      a.fillCell(at.sec, at.idx, ctrl, ref.cell, color);
-      fm.applied.set(key, color);
+      a.styleCell(at.sec, at.idx, ctrl, ref.cell, fills.get(rc), borders.get(rc) as BorderStyle | undefined);
+      fm.applied.set(key, `${fills.get(rc) ?? ''}|${borders.get(rc) ?? ''}`);
       touched = true;
     }
     if (!touched) return false;
@@ -509,6 +610,7 @@ export class Reconciler {
       m.fmt.delete(id);
       m.pf?.delete(id);
       m.ps0?.delete(id);
+      m.st0?.delete(id);
       m.ids.splice(i, 1);
       touched = true;
     }
@@ -550,31 +652,47 @@ export class Reconciler {
 
   /**
    * 새 문단은 rHWP 가 앞 문단의 모양을 물려 만들 수 있다. 앞 문단에 덧입힌 모양이 있으면
-   * 새 문단은 앞 문단의 원래 모양에서 시작하게 해, 언제 만들었든(실시간이든 저장 때든) 같은 결과가 되게 한다.
+   * 새 문단은 앞 문단의 원래 모양(스타일 포함)에서 시작하게 해, 언제 만들었든(실시간이든 저장 때든) 같은 결과가 되게 한다.
    */
   private resetFreshShape(ref: ListRef, idx: number, id: string, prevId: string, m: Mirror): void {
     const base = m.ps0?.get(prevId);
     if (base === undefined) return;
+    const st0 = m.st0?.get(prevId);
+    if (st0 !== undefined && this.adapter.styleId(ref, idx) !== st0) this.adapter.applyStyle(ref, idx, st0);
     if (this.adapter.paraShapeId(ref, idx) !== base) this.adapter.setParaShapeId(ref, idx, base);
     m.ps0!.set(id, base);
+    if (st0 !== undefined) (m.st0 ??= new Map()).set(id, st0);
   }
 
-  /** 문단에 덧입힌 모양(ind·al·ls·ml·mr·sb·sa·pb)을 맞춘다. 원래 모양 번호로 되돌린 뒤 덧입힌 값을 한 번에 입힌다. */
+  /**
+   * 문단에 덧입힌 모양(스타일, ind·al·ls·ml·mr·sb·sa·pb, 문단 머리)을 맞춘다.
+   * 원래 모양(또는 고른 스타일의 모양)으로 되돌린 뒤 덧입힌 값을 한 번에 입힌다.
+   */
   private syncParaShape(ref: ListRef, idx: number, id: string, para: Para, m: Mirror): boolean {
-    const props = paraToProps(paraAttrs(para));
-    const want = props ? JSON.stringify(props) : '';
+    const a = this.adapter;
+    const attrs = paraAttrs(para);
+    const props = paraToProps(attrs, (hd) => a.headId(hd));
+    const st = attrs.st ?? undefined;
+    const want = props || st !== undefined ? JSON.stringify([st ?? null, props]) : '';
     const have = m.pf?.get(id) ?? '';
     if (want === have) return false;
-    const a = this.adapter;
     m.pf ??= new Map();
     m.ps0 ??= new Map();
-    if (!m.ps0.has(id)) m.ps0.set(id, a.paraShapeId(ref, idx));
+    m.st0 ??= new Map();
+    if (!m.ps0.has(id)) {
+      m.ps0.set(id, a.paraShapeId(ref, idx));
+      m.st0.set(id, a.styleId(ref, idx));
+    }
     const base = m.ps0.get(id)!;
-    if (a.paraShapeId(ref, idx) !== base) a.setParaShapeId(ref, idx, base);
-    if (props) {
-      a.applyParaFormat(ref, idx, props);
-      m.pf.set(id, want);
-    } else m.pf.delete(id);
+    const st0 = m.st0.get(id) ?? 0;
+    if (st !== undefined) a.applyStyle(ref, idx, st);
+    else {
+      if (a.styleId(ref, idx) !== st0) a.applyStyle(ref, idx, st0);
+      if (a.paraShapeId(ref, idx) !== base) a.setParaShapeId(ref, idx, base);
+    }
+    if (props) a.applyParaFormat(ref, idx, props);
+    if (want) m.pf.set(id, want);
+    else m.pf.delete(id);
     return true;
   }
 
@@ -664,8 +782,22 @@ export function collectChanges(events: Y.YEvent<Y.AbstractType<unknown>>[], into
   if (!first) return into;
   const lists = getLists(first.transaction.doc);
   const tables = getTables(first.transaction.doc);
+  const settings = getSettings(first.transaction.doc);
+  const pics = getPics(first.transaction.doc);
   for (const ev of events) {
     let t: Y.AbstractType<unknown> | null = ev.target;
+    if (t === settings) {
+      into.set(SETTINGS_KEY, null);
+      continue;
+    }
+    // 그림이 바뀜: 그림 열쇠를 넣는다.
+    let pu: Y.AbstractType<unknown> | null = t;
+    while (pu && pu.parent && pu.parent !== pics) pu = pu.parent as Y.AbstractType<unknown>;
+    if (t === pics || (pu && pu.parent === pics)) {
+      if (t === pics) for (const key of ev.keys.keys()) into.set(key, null);
+      else if (pu!._item?.parentSub) into.set(pu!._item.parentSub, null);
+      continue;
+    }
     // 표 구조가 바뀜: 표 열쇠를 넣는다.
     let up: Y.AbstractType<unknown> | null = t;
     while (up && up.parent && up.parent !== tables) up = up.parent as Y.AbstractType<unknown>;

@@ -4,6 +4,8 @@
 import * as Y from 'yjs';
 import {
   getLists,
+  getPics,
+  picKey,
   getTables,
   cellKey,
   tableKey,
@@ -218,6 +220,36 @@ export function setCellFill(ydoc: Y.Doc, tkey: string, cells: [string, string][]
     if (color === null) fills.delete(mergeKey(r, c));
     else fills.set(mergeKey(r, c), color);
   }
+}
+
+/** 칸 테두리를 덧입힌다 (null = 원래대로) */
+export function setCellBorder(ydoc: Y.Doc, tkey: string, cells: [string, string][], style: string | null): void {
+  const { t } = table(ydoc, tkey);
+  let borders = tableMap<string>(t, 'borders');
+  if (!borders) {
+    borders = new Y.Map<string>();
+    t.set('borders', borders);
+  }
+  for (const [r, c] of cells) {
+    if (style === null) borders.delete(mergeKey(r, c));
+    else borders.set(mergeKey(r, c), style);
+  }
+}
+
+/**
+ * 그림 넣기: 본문 리스트의 idx 문단 뒤에 그림을 품을 빈 문단을 만들고 그림 정보를 둔다. 그림 열쇠를 돌려준다.
+ * data 는 그림 파일 바이트, w·h 는 HWPUNIT, nw·nh 는 원본 픽셀 크기.
+ */
+export function insertPicture(ydoc: Y.Doc, body: ParaList, idx: number, pic: { data: Uint8Array; ext: string; w: number; h: number; nw: number; nh: number; desc: string }): string {
+  const ownerId = newId('n');
+  const key = picKey(ownerId);
+  ydoc.transact(() => {
+    body.insert(idx + 1, [makePara(ownerId, undefined)]);
+    const m = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries(pic)) m.set(k, v);
+    getPics(ydoc).set(key, m);
+  });
+  return key;
 }
 
 /**

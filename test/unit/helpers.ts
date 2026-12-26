@@ -1,6 +1,6 @@
 import * as Y from 'yjs';
 import { initRhwp, openDocument, HwpDocument } from '../../src/shared/rhwp-node.ts';
-import { seedYDoc, getLists, getTables, bodyKey, paraText } from '../../src/shared/model.ts';
+import { seedYDoc, getLists, getTables, getSettings, getPics, bodyKey, paraText } from '../../src/shared/model.ts';
 import type { Lists, ParaList } from '../../src/shared/model.ts';
 import { Reconciler, collectChanges } from '../../src/shared/reconciler.ts';
 
@@ -63,6 +63,8 @@ export function makePeer(base: Uint8Array, update: Uint8Array): Peer {
   const lists = getLists(ydoc);
   lists.observeDeep((events) => rec.sync(collectChanges(events)));
   getTables(ydoc).observeDeep((events) => rec.sync(collectChanges(events)));
+  getSettings(ydoc).observeDeep((events) => rec.sync(collectChanges(events)));
+  getPics(ydoc).observeDeep((events) => rec.sync(collectChanges(events)));
   return { ydoc, hwp, rec, lists, body: list(lists, bodyKey(0)) };
 }
 
