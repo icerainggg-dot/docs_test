@@ -5,12 +5,13 @@ import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { Reconciler, collectChanges } from '../../../src/shared/reconciler.ts';
 import type { Changes } from '../../../src/shared/reconciler.ts';
-import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, parseKey, tableKey, cellKey, tableRows, tableCols, emptyCellList } from '../../../src/shared/model.ts';
+import { getLists, getTables, keyOfList, bodyKey, isBodyKey, paraId, paraText, paraAttrs, parseKey, tableKey, cellKey, tableRows, tableCols, emptyCellList } from '../../../src/shared/model.ts';
 import type { Tables } from '../../../src/shared/model.ts';
 import * as tops from '../../../src/shared/table-ops.ts';
 import type { Lists, ParaList } from '../../../src/shared/model.ts';
-import { validOverlay, FONT_SIZE_MIN, FONT_SIZE_MAX, SPACING_MIN, SPACING_MAX, INDENT_LIMIT, indentFromPx } from '../../../src/shared/hwp-adapter.ts';
-import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef } from '../../../src/shared/hwp-adapter.ts';
+import { validOverlay, validParaAttr, FONT_SIZE_MIN, FONT_SIZE_MAX, SPACING_MIN, SPACING_MAX, RATIO_MIN, RATIO_MAX, INDENT_LIMIT, indentFromPx, OVERLAY_KEYS, PARA_KEYS, PARA_UNITS_PER_PT, LINE_SPACING_MIN, LINE_SPACING_MAX } from '../../../src/shared/hwp-adapter.ts';
+import type { HwpAdapter, HitResult, OverlayKey, TextAttrs, ListRef, ParaAttrs, ParaKey, Align } from '../../../src/shared/hwp-adapter.ts';
+import type { DeltaInsert } from '../../../src/shared/model.ts';
 import * as ops from '../../../src/shared/ops.ts';
 
 const { LOCAL } = ops;
@@ -18,6 +19,8 @@ const NONE = 0xffffffff;
 const COMPOSE_DEFER_MAX_MS = 2000;
 
 /** 글자 크기 목록 (pt) — 도구 모음과 크게/작게 단계 */
+export const ALIGN_NAMES: Record<Align, string> = { justify: '양쪽', left: '왼쪽', center: '가운데', right: '오른쪽', distribute: '배분', split: '나눔' };
+
 export const SIZE_CHOICES = [8, 9, 10, 10.5, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 60, 72];
 
 /** 편집 위치: 어느 리스트의 몇째 문단, 몇째 글자 */
@@ -40,6 +43,47 @@ export interface FormatState {
   size: number;
   /** 글자 색 #rrggbb */
   color: string;
+  /** 위첨자·아래첨자 */
+  sup: boolean;
+  sub: boolean;
+  /** 형광펜 색 (#rrggbb, 없으면 '') */
+  hl: string;
+  /** 장평 %, 자간 % */
+  ratio: number;
+  spacing: number;
+}
+
+/** 문단 모양 (도구 모음·대화상자 표시용, 길이는 pt) */
+export interface ParaState {
+  align: Align;
+  /** 줄 간격 % (비율이 아니면 0) */
+  lineSpacing: number;
+  left: number;
+  right: number;
+  /** 첫 줄: + 들여쓰기, − 내어쓰기 */
+  indent: number;
+  before: number;
+  after: number;
+  pageBreak: boolean;
+}
+
+/** 찾은 자리 */
+export interface Match {
+  key: string;
+  idx: number;
+  from: number;
+  to: number;
+}
+
+export interface FindOptions {
+  caseSensitive?: boolean;
+}
+
+/** 편집기 안 복사본 (서식 있는 붙여넣기) */
+export interface RichClip {
+  text: string;
+  paras: DeltaInsert[][];
+  doc: string;
 }
 
 export interface Selection {
@@ -111,6 +155,14 @@ export class Editor {
   pending: TextAttrs | null = null;
   /** 잠깐 띄울 안내 (예: "자간 -3%"). 'notice' 이벤트와 함께 바뀐다. */
   notice = '';
+  /** 문서 id (서식 있는 붙여넣기에서 같은 문서인지 가린다) */
+  docId = '';
+  /** 셀 블록(F5): 0 없음, 1 블록 이동, 2 블록 넓히기 */
+  blockMode: 0 | 1 | 2 = 0;
+  /** 모양 복사(Alt+C)로 담아 둔 모양 */
+  shapeClip: { attrs: TextAttrs; para: ParaAttrs } | null = null;
+  private blockAnchor: { r: number; c: number } | null = null;
+  private blockHead: { r: number; c: number } | null = null;
 
   private sel: { anchor: Y.RelativePosition; head: Y.RelativePosition } | null = null;
   private lastHead: EdPos | null = null;
@@ -274,6 +326,7 @@ export class Editor {
   setSelection(anchor: EdPos, head: EdPos, { keepX = false }: { keepX?: boolean } = {}): void {
     if (anchor.key !== head.key) anchor = head;
     this.cellSel = null;
+    this.blockMode = 0;
     this.pending = null;
     this.sel = { anchor: this.toRel(anchor), head: this.toRel(head) };
     this.lastHead = head;
@@ -449,7 +502,9 @@ export class Editor {
    */
   applyAttrs(attrs: TextAttrs): boolean {
     if (this.readOnly) return false;
-    for (const [k, v] of Object.entries(attrs)) if (v !== null && !validOverlay(k as OverlayKey, v)) return false;
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'cs' ? !(v === null || (typeof v === 'number' && Number.isInteger(v) && v >= 0)) : v !== null && !validOverlay(k as OverlayKey, v)) return false;
+    }
     const cs = this.cellSel;
     if (cs) {
       const keys = this.cellKeysIn(cs);
@@ -527,25 +582,33 @@ export class Editor {
     return msg;
   }
 
-  /** rHWP 가 그리는 자간(%) — 리스트 key 의 문단 idx, 글자 c */
-  private spacingAt(key: string, idx: number, c: number): number {
+  /** rHWP 가 그리는 자간(sp)·장평(rt) % — 리스트 key 의 문단 idx, 글자 c */
+  private charNumberAt(kind: 'sp' | 'rt', key: string, idx: number, c: number): number {
+    const dflt = kind === 'sp' ? 0 : 100;
     const hp = this.hwpPos({ key, idx, off: c });
-    if (!hp) return 0;
+    if (!hp) return dflt;
     try {
       const len = this.adapter.paraLen(hp.ref, hp.idx);
-      return this.adapter.charProps(hp.ref, hp.idx, Math.min(hp.off, Math.max(0, len - 1))).spacings?.[0] ?? 0;
+      const cp = this.adapter.charProps(hp.ref, hp.idx, Math.min(hp.off, Math.max(0, len - 1)));
+      return (kind === 'sp' ? cp.spacings : cp.ratios)?.[0] ?? dflt;
     } catch {
-      return 0;
+      return dflt;
     }
   }
 
-  /**
-   * 자간을 delta(%) 만큼 (한/글 Alt+Shift+N / Alt+Shift+W).
-   * 고른 글자(또는 고른 표 칸들)는 글자마다 지금 자간에서 더하고 빼며, 고른 것이 없으면 다음에 입력할 글자에.
-   */
+  /** 자간을 delta(%) 만큼 (한/글 Alt+Shift+N / Alt+Shift+W). */
   adjustSpacing(delta: number): boolean {
+    return this.adjustCharNumber('sp', delta);
+  }
+
+  /**
+   * 자간·장평을 delta(%) 만큼.
+   * 고른 글자(또는 고른 표 칸들)는 글자마다 지금 값에서 더하고 빼며, 고른 것이 없으면 다음에 입력할 글자에.
+   */
+  private adjustCharNumber(kind: 'sp' | 'rt', delta: number): boolean {
     if (this.readOnly) return false;
-    const clamp = (v: number): number => Math.max(SPACING_MIN, Math.min(SPACING_MAX, Math.round(v)));
+    const [lo, hi, name] = kind === 'sp' ? [SPACING_MIN, SPACING_MAX, '자간'] : [RATIO_MIN, RATIO_MAX, '장평'];
+    const clamp = (v: number): number => Math.max(lo, Math.min(hi, Math.round(v)));
     // 바꿀 구간: [리스트, 문단, 시작, 끝]
     const spans: [string, number, number, number][] = [];
     const cs = this.cellSel;
@@ -560,14 +623,14 @@ export class Editor {
         spans.push([s.start.key, i, i === s.start.idx ? s.start.off : 0, i === s.end.idx ? s.end.off : this.textLen(s.start.key, i)]);
       }
     } else {
-      const cur = this.pending?.sp ?? this.spacingAt(s.head.key, s.head.idx, Math.max(0, s.head.off - 1));
+      const cur = this.pending?.[kind] ?? this.charNumberAt(kind, s.head.key, s.head.idx, Math.max(0, s.head.off - 1));
       const next = clamp(cur + delta);
-      this.pending = { ...this.pending, sp: next };
+      this.pending = { ...this.pending, [kind]: next };
       this.emit('selection');
-      this.say(`자간 ${next}% (다음에 입력할 글자)`);
+      this.say(`${name} ${next}% (다음에 입력할 글자)`);
       return true;
     }
-    // 글자 모양 구간마다 지금 자간을 읽고, 그 값에서 더하고 뺀다 (섞인 자간도 차이를 유지).
+    // 글자 모양 구간마다 지금 값을 읽고, 그 값에서 더하고 뺀다 (섞인 값도 차이를 유지).
     const edits: [string, number, number, number, number][] = [];
     for (const [key, idx, from, to] of spans) {
       if (to <= from) continue;
@@ -577,18 +640,18 @@ export class Editor {
         const b = Math.min(pos + op.insert.length, to);
         pos += op.insert.length;
         if (a >= b) continue;
-        edits.push([key, idx, a, b, clamp(this.spacingAt(key, idx, a) + delta)]);
+        edits.push([key, idx, a, b, clamp(this.charNumberAt(kind, key, idx, a) + delta)]);
       }
     }
     if (!edits.length) return false;
     this.undoManager.stopCapturing();
     this.transact(() => {
-      for (const [key, idx, a, b, v] of edits) ops.formatRange(this.list(key), idx, a, idx, b, { sp: v });
+      for (const [key, idx, a, b, v] of edits) ops.formatRange(this.list(key), idx, a, idx, b, { [kind]: v });
     });
     this.undoManager.stopCapturing();
     this.emit('selection');
     const vals = [...new Set(edits.map((e) => e[4]))];
-    this.say(vals.length === 1 ? `자간 ${vals[0]}%` : `자간 ${delta > 0 ? '+' : ''}${delta}% (${Math.min(...vals)}~${Math.max(...vals)}%)`);
+    this.say(vals.length === 1 ? `${name} ${vals[0]}%` : `${name} ${delta > 0 ? '+' : ''}${delta}% (${Math.min(...vals)}~${Math.max(...vals)}%)`);
     return true;
   }
 
@@ -659,6 +722,11 @@ export class Editor {
     let font = '';
     let size = 0;
     let color = '#000000';
+    let sup = false;
+    let sub = false;
+    let hl = '';
+    let ratio = 100;
+    let spacing = 0;
     const hp = this.hwpPos(pos);
     if (hp) {
       try {
@@ -669,6 +737,11 @@ export class Editor {
         font = cp.fontFamily;
         size = cp.fontSize / 100;
         color = cp.textColor;
+        sup = cp.superscript;
+        sub = cp.subscript;
+        hl = cp.shadeColor && cp.shadeColor.toLowerCase() !== '#ffffff' ? cp.shadeColor : '';
+        ratio = cp.ratios?.[0] ?? 100;
+        spacing = cp.spacings?.[0] ?? 0;
       } catch {
         /* 아직 반영되지 않은 문단 */
       }
@@ -682,6 +755,11 @@ export class Editor {
       font: pd?.ff ?? font,
       size: pd?.fs ? pd.fs / 100 : size,
       color: pd?.col ?? color,
+      sup: pd?.va ? pd.va === 'sup' : sup,
+      sub: pd?.va ? pd.va === 'sub' : sub,
+      hl: pd?.hl ? (pd.hl === 'none' ? '' : pd.hl) : hl,
+      ratio: pd?.rt ?? ratio,
+      spacing: pd?.sp ?? spacing,
     };
   }
 
@@ -868,6 +946,8 @@ export class Editor {
     const ae = span(fromKey, ar, ac);
     const be = span(toKey, br, bc);
     this.cellSel = { tkey, r1: Math.min(ar, br), c1: Math.min(ac, bc), r2: Math.max(ae.r2, be.r2), c2: Math.max(ae.c2, be.c2) };
+    this.blockAnchor = { r: ar, c: ac };
+    this.blockHead = { r: br, c: bc };
     this.emit('selection');
   }
 
@@ -1070,6 +1150,717 @@ export class Editor {
     const sec = this.rec.ref(this.selection().head.key)?.sec ?? 0;
     const idx = this.rec.indexOf(bodyKey(sec), ownerId);
     this.setCaret({ key: bodyKey(sec), idx: Math.max(0, idx), off: 0 });
+  }
+
+  // ── 글자 모양 (더) ──────────────────────────────────────────
+
+  /** 위첨자/아래첨자 켬·끔 (한/글 Alt+Shift+P / Alt+Shift+S) */
+  toggleScript(kind: 'sup' | 'sub'): boolean {
+    if (this.readOnly) return false;
+    return this.applyAttrs({ va: this.formatState()[kind] ? 'none' : kind });
+  }
+
+  /** 형광펜 (#rrggbb, 'none' = 지우기) */
+  setHighlight(color: string): boolean {
+    return this.applyAttrs({ hl: color === 'none' ? 'none' : color.toLowerCase() });
+  }
+
+  /** 장평을 delta(%) 만큼 (한/글 Alt+Shift+J / Alt+Shift+K) */
+  adjustRatio(delta: number): boolean {
+    return this.adjustCharNumber('rt', delta);
+  }
+
+  /** 보통 모양 (Alt+Shift+C): 덧입힌 글자 모양을 모두 지워 원래 모양으로 */
+  resetCharShape(): boolean {
+    const attrs: TextAttrs = {};
+    for (const k of OVERLAY_KEYS) attrs[k] = null;
+    const ok = this.applyAttrs(attrs);
+    if (ok) this.say('보통 모양');
+    return ok;
+  }
+
+  /** 글자 모양을 한꺼번에 (글자 모양 대화상자). null 은 덧입힌 값을 지운다. */
+  setCharShape(attrs: TextAttrs): boolean {
+    return this.applyAttrs(attrs);
+  }
+
+  /**
+   * 모양 복사 (Alt+C): 고른 것이 없으면 커서 자리의 글자·문단 모양을 담고,
+   * 고른 것이 있으면 담아 둔 모양을 입힌다.
+   */
+  copyShape(): string {
+    const s = this.selection();
+    if ((this.cellSel || !s.collapsed) && this.shapeClip) {
+      if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+      const clip = this.shapeClip;
+      const attrs: TextAttrs = { cs: clip.attrs.cs ?? null };
+      for (const k of OVERLAY_KEYS) attrs[k] = (clip.attrs[k] ?? null) as never;
+      const para: ParaAttrs = {};
+      for (const k of PARA_KEYS) if (k !== 'pb') (para as Record<string, unknown>)[k] = clip.para[k] ?? null;
+      this.undoManager.stopCapturing();
+      this.transact(() => {
+        this.applyAttrs(attrs);
+        for (const [key, idx] of this.paraTargets()) ops.setParaAttrs(this.list(key), idx, para);
+      });
+      this.undoManager.stopCapturing();
+      this.emit('selection');
+      return this.fail('모양을 입혔습니다.');
+    }
+    const p = this.list(s.head.key).get(s.head.idx);
+    if (!p) return this.fail('모양을 복사할 수 없습니다.');
+    this.shapeClip = { attrs: ops.attrsAt(p, Math.max(0, s.head.off - (s.head.off > 0 ? 1 : 0))), para: paraAttrs(p) };
+    return this.fail('모양을 담았습니다. 입힐 곳을 고른 뒤 Alt+C 를 누르세요.');
+  }
+
+  // ── 문단 모양 ───────────────────────────────────────────────
+
+  /** 문단 모양을 바꿀 문단들: 고른 칸들의 모든 문단, 고른 글자의 문단들, 아니면 커서 문단 */
+  private paraTargets(): [string, number][] {
+    const out: [string, number][] = [];
+    if (this.cellSel) {
+      for (const key of this.cellKeysIn(this.cellSel)) for (let i = 0; i < this.list(key).length; i++) out.push([key, i]);
+      return out;
+    }
+    const s = this.selection();
+    for (let i = s.start.idx; i <= s.end.idx; i++) out.push([s.start.key, i]);
+    return out;
+  }
+
+  /** 문단 모양을 덧입힌다. null 은 그 값을 원래대로. 안 되면 까닭을 돌려준다. */
+  setParaAttrs(attrs: ParaAttrs): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    for (const [k, v] of Object.entries(attrs)) if (v !== null && v !== undefined && !validParaAttr(k as ParaKey, v)) return this.fail('문단 모양 값이 범위를 벗어났습니다.');
+    const targets = this.paraTargets();
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      for (const [key, idx] of targets) ops.setParaAttrs(this.list(key), idx, attrs);
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  /** 정렬 (한/글 Ctrl+Shift+L/C/R/M/T/D) */
+  setAlign(al: Align): string | null {
+    const r = this.setParaAttrs({ al });
+    if (!r) this.say(`${ALIGN_NAMES[al]} 정렬`);
+    return r;
+  }
+
+  /** 커서 문단(또는 첫 칸 첫 문단)의 문단 모양 */
+  paraState(): ParaState {
+    const [key, idx] = this.paraTargets()[0] ?? [this.selection().head.key, this.selection().head.idx];
+    const hp = this.hwpPos({ key, idx, off: 0 });
+    const pt = (px: number): number => Math.round(((px * 72) / 96) * 10) / 10;
+    const none: ParaState = { align: 'justify', lineSpacing: 160, left: 0, right: 0, indent: 0, before: 0, after: 0, pageBreak: false };
+    if (!hp) return none;
+    try {
+      const p = this.adapter.paraProps(hp.ref, hp.idx);
+      return {
+        align: p.alignment,
+        lineSpacing: /percent/i.test(p.lineSpacingType) ? p.lineSpacing : 0,
+        left: pt(p.marginLeft),
+        right: pt(p.marginRight),
+        indent: pt(p.indent),
+        // rHWP 는 문단 간격을 화면 px 의 두 배로 알려 준다.
+        before: pt(p.spacingBefore / 2),
+        after: pt(p.spacingAfter / 2),
+        pageBreak: !!p.pageBreakBefore,
+      };
+    } catch {
+      return none;
+    }
+  }
+
+  /** 문단 모양 대화상자: 길이는 pt. 바꾸지 않을 값은 undefined. */
+  setParaShapePt(v: { align?: Align; lineSpacing?: number; left?: number; right?: number; indent?: number; before?: number; after?: number; pageBreak?: boolean }): string | null {
+    const u = (pt: number): number => Math.round((pt * PARA_UNITS_PER_PT) / 2) * 2;
+    const attrs: ParaAttrs = {};
+    if (v.align) attrs.al = v.align;
+    if (v.lineSpacing !== undefined) attrs.ls = Math.round(v.lineSpacing);
+    if (v.left !== undefined) attrs.ml = u(v.left);
+    if (v.right !== undefined) attrs.mr = u(v.right);
+    if (v.indent !== undefined) attrs.ind = u(v.indent);
+    if (v.before !== undefined) attrs.sb = u(v.before);
+    if (v.after !== undefined) attrs.sa = u(v.after);
+    if (v.pageBreak !== undefined) attrs.pb = v.pageBreak || null;
+    return this.setParaAttrs(attrs);
+  }
+
+  /** 줄 간격을 delta(%) 만큼 (한/글 Alt+Shift+A 줄이기 / Alt+Shift+Z 늘리기) */
+  stepLineSpacing(delta: number): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const edits: [string, number, number][] = [];
+    for (const [key, idx] of this.paraTargets()) {
+      const hp = this.hwpPos({ key, idx, off: 0 });
+      if (!hp) continue;
+      let cur = 160;
+      try {
+        const p = this.adapter.paraProps(hp.ref, hp.idx);
+        if (/percent/i.test(p.lineSpacingType)) cur = p.lineSpacing;
+      } catch {
+        /* 기본값 */
+      }
+      edits.push([key, idx, Math.max(LINE_SPACING_MIN, Math.min(LINE_SPACING_MAX, Math.round((cur + delta) / 5) * 5))]);
+    }
+    if (!edits.length) return this.fail('이 자리에서는 줄 간격을 바꿀 수 없습니다.');
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      for (const [key, idx, v] of edits) ops.setParaAttrs(this.list(key), idx, { ls: v });
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    const vals = [...new Set(edits.map((e) => e[2]))];
+    this.say(vals.length === 1 ? `줄 간격 ${vals[0]}%` : `줄 간격 ${delta > 0 ? '+' : ''}${delta}%`);
+    return null;
+  }
+
+  /** 쪽 나누기 (Ctrl+Enter, 본문에서): 커서 뒤의 글을 다음 쪽에서 시작한다. */
+  pageBreak(): string | null {
+    if (this.readOnly) return this.fail('보기 권한으로는 고칠 수 없습니다.');
+    const s = this.selection();
+    if (!isBodyKey(s.head.key)) return this.fail('쪽 나누기는 본문에서 할 수 있습니다.');
+    const key = s.start.key;
+    const list = this.list(key);
+    this.undoManager.stopCapturing();
+    const p = this.transact(() => {
+      let at = s.collapsed ? s.start : this.deleteSelectionIn(s);
+      if (at.off > 0 || at.idx === 0) at = ops.splitPara(list, at.idx, at.off);
+      ops.setParaAttrs(list, at.idx, { pb: true });
+      return at;
+    });
+    this.undoManager.stopCapturing();
+    this.setCaret({ key, ...p });
+    this.say('쪽 나누기');
+    return null;
+  }
+
+  // ── 찾기·바꾸기 ─────────────────────────────────────────────
+
+  /** 문서 차례대로 모든 문단 (본문 문단 뒤에 그 문단이 품은 표의 칸 문단들) */
+  private paragraphsInOrder(): { key: string; idx: number }[] {
+    const out: { key: string; idx: number }[] = [];
+    const tablesOf = new Map<string, string[]>();
+    for (const tk of this.tables.keys()) {
+      const [, owner = ''] = tk.split('|');
+      tablesOf.set(owner, [...(tablesOf.get(owner) ?? []), tk]);
+    }
+    const visit = (key: string): void => {
+      const list = this.lists.get(key);
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) {
+        out.push({ key, idx: i });
+        const id = paraId(list.get(i)!);
+        for (const tk of (tablesOf.get(id) ?? []).sort((a, b) => Number(a.split('|')[2]) - Number(b.split('|')[2]))) {
+          const t = this.tables.get(tk)!;
+          const [, owner = '', ctrl] = tk.split('|');
+          for (const r of tableRows(t)) for (const c of tableCols(t)) visit(cellKey(owner, Number(ctrl), r, c));
+        }
+      }
+    };
+    for (let s = 0; s < this.adapter.sectionCount(); s++) visit(bodyKey(s));
+    return out;
+  }
+
+  /** 찾을 말이 나오는 모든 자리 (문단을 넘지는 않는다) */
+  findAll(query: string, opts: FindOptions = {}): Match[] {
+    if (!query) return [];
+    const q = opts.caseSensitive ? query : query.toLowerCase();
+    const out: Match[] = [];
+    for (const { key, idx } of this.paragraphsInOrder()) {
+      let str = this.text(key, idx).toString();
+      if (!opts.caseSensitive) str = str.toLowerCase();
+      for (let at = str.indexOf(q); at >= 0; at = str.indexOf(q, at + q.length)) out.push({ key, idx, from: at, to: at + q.length });
+    }
+    return out;
+  }
+
+  /** 커서 다음(또는 앞)의 찾을 말을 고른다. 끝에 닿으면 처음부터. 찾은 개수를 돌려준다. */
+  findNext(query: string, backward = false, opts: FindOptions = {}): number {
+    const all = this.findAll(query, opts);
+    if (!all.length) {
+      this.say(`"${query}" 을(를) 찾지 못했습니다.`);
+      return 0;
+    }
+    const order = this.paragraphsInOrder();
+    const rank = new Map(order.map((p, i) => [`${p.key}#${p.idx}`, i]));
+    const r = (key: string, idx: number, off: number): number => (rank.get(`${key}#${idx}`) ?? 0) * 1e6 + off;
+    const s = this.selection();
+    const here = backward ? r(s.start.key, s.start.idx, s.start.off) : r(s.end.key, s.end.idx, s.end.off);
+    const m = backward ? ([...all].reverse().find((x) => r(x.key, x.idx, x.to) <= here - (s.collapsed ? 0 : 1)) ?? all[all.length - 1]!) : (all.find((x) => r(x.key, x.idx, x.from) >= here) ?? all[0]!);
+    this.setSelection({ key: m.key, idx: m.idx, off: m.from }, { key: m.key, idx: m.idx, off: m.to });
+    this.say(`${all.indexOf(m) + 1} / ${all.length}`);
+    return all.length;
+  }
+
+  /** 고른 글자가 찾을 말이면 바꾸고 다음 것을 고른다. */
+  replaceNext(query: string, repl: string, opts: FindOptions = {}): number {
+    if (this.readOnly) {
+      this.say('보기 권한으로는 고칠 수 없습니다.');
+      return 0;
+    }
+    const s = this.selection();
+    const cur = this.selectedText();
+    if (!s.collapsed && (opts.caseSensitive ? cur === query : cur.toLowerCase() === query.toLowerCase())) {
+      const list = this.list(s.start.key);
+      const p = this.transact(() => {
+        const para = list.get(s.start.idx)!;
+        const attrs = ops.attrsAt(para, s.start.off + 1);
+        ops.deleteRange(list, s.start.idx, s.start.off, s.end.idx, s.end.off);
+        return repl ? ops.insertText(list, s.start.idx, s.start.off, repl, attrs) : { idx: s.start.idx, off: s.start.off };
+      });
+      this.setCaret({ key: s.start.key, ...p });
+    }
+    return this.findNext(query, false, opts);
+  }
+
+  /** 모두 바꾸기 — 한 번에 실행 취소된다. 바꾼 개수를 돌려준다. */
+  replaceAll(query: string, repl: string, opts: FindOptions = {}): number {
+    if (this.readOnly) {
+      this.say('보기 권한으로는 고칠 수 없습니다.');
+      return 0;
+    }
+    const all = this.findAll(query, opts);
+    if (!all.length) {
+      this.say(`"${query}" 을(를) 찾지 못했습니다.`);
+      return 0;
+    }
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      // 같은 문단 안에서는 뒤에서부터 바꿔야 앞 자리가 밀리지 않는다.
+      for (const m of [...all].reverse()) {
+        const list = this.list(m.key);
+        const attrs = ops.attrsAt(list.get(m.idx)!, m.from + 1);
+        ops.deleteRange(list, m.idx, m.from, m.idx, m.to);
+        if (repl) ops.insertText(list, m.idx, m.from, repl, attrs);
+      }
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say(`${all.length}개를 바꿨습니다.`);
+    return all.length;
+  }
+
+  // ── 단어 단위 ───────────────────────────────────────────────
+
+  /** 단어 단위로 옮기기 (Ctrl+← / Ctrl+→, Shift 를 함께 누르면 고르기) */
+  moveWord(dir: -1 | 1, extend: boolean): void {
+    const { head } = this.selection();
+    this.moveHead(this.wordEdge(head, dir), extend);
+  }
+
+  private wordEdge(pos: EdPos, dir: -1 | 1): EdPos {
+    const list = this.list(pos.key);
+    const str = this.text(pos.key, pos.idx).toString();
+    const space = (ch: string | undefined): boolean => ch !== undefined && /\s/.test(ch);
+    let off = pos.off;
+    if (dir > 0) {
+      if (off >= str.length) return pos.idx < list.length - 1 ? { key: pos.key, idx: pos.idx + 1, off: 0 } : pos;
+      while (off < str.length && !space(str[off])) off++;
+      while (off < str.length && space(str[off])) off++;
+    } else {
+      if (off <= 0) return pos.idx > 0 ? { key: pos.key, idx: pos.idx - 1, off: this.textLen(pos.key, pos.idx - 1) } : pos;
+      while (off > 0 && space(str[off - 1])) off--;
+      while (off > 0 && !space(str[off - 1])) off--;
+    }
+    return { key: pos.key, idx: pos.idx, off };
+  }
+
+  /** 단어 지우기 (Ctrl+Backspace 앞 단어 / Ctrl+Delete 뒤 단어) */
+  deleteWord(dir: -1 | 1): void {
+    if (this.readOnly || this.deleteSelection()) return;
+    const { head } = this.selection();
+    const edge = this.wordEdge(head, dir);
+    if (edge.idx !== head.idx) return dir < 0 ? this.backspace() : this.del();
+    const [a, b] = dir < 0 ? [edge.off, head.off] : [head.off, edge.off];
+    if (a === b) return;
+    this.transact(() => ops.deleteRange(this.list(head.key), head.idx, a, head.idx, b));
+    this.setCaret({ key: head.key, idx: head.idx, off: a });
+  }
+
+  // ── 서식 있는 복사·붙여넣기 ─────────────────────────────────
+
+  /** 고른 글자를 서식째 담는다 (편집기 안 붙여넣기용). 고른 칸들은 글자만 (칸은 탭, 행은 줄바꿈). */
+  copyRich(): RichClip | null {
+    if (this.cellSel) {
+      const cs = this.cellSel;
+      const t = this.tables.get(cs.tkey);
+      if (!t) return null;
+      const [, owner = '', ctrl] = cs.tkey.split('|');
+      const rows: string[] = [];
+      for (let r = cs.r1; r <= cs.r2; r++) {
+        const cells: string[] = [];
+        for (let c = cs.c1; c <= cs.c2; c++) {
+          const key = cellKey(owner, Number(ctrl), tableRows(t)[r]!, tableCols(t)[c]!);
+          const list = this.lists.get(key);
+          cells.push(list ? Array.from({ length: list.length }, (_, i) => this.text(key, i).toString()).join(' ') : '');
+        }
+        rows.push(cells.join('\t'));
+      }
+      return { text: rows.join('\n'), paras: [], doc: this.docId };
+    }
+    const s = this.selection();
+    if (s.collapsed) return null;
+    const list = this.list(s.start.key);
+    return { text: this.selectedText(), paras: ops.rangeDeltas(list, s.start.idx, s.start.off, s.end.idx, s.end.off), doc: this.docId };
+  }
+
+  /** 서식 있는 붙여넣기. 다른 문서에서 담은 것은 원본 글자모양 번호를 버린다 (덧입힌 서식은 그대로). */
+  pasteRich(clip: RichClip): void {
+    if (this.readOnly) return;
+    if (!clip.paras.length) return this.type(clip.text);
+    const same = clip.doc === this.docId;
+    const paras = clip.paras.map((delta) =>
+      delta.map((op) => {
+        const attributes: TextAttrs = {};
+        for (const [k, v] of Object.entries(op.attributes ?? {})) {
+          if (k === 'cs' ? same && typeof v === 'number' : validOverlay(k as OverlayKey, v)) (attributes as Record<string, unknown>)[k] = v;
+        }
+        return { insert: op.insert, attributes };
+      }),
+    );
+    const s = this.selection();
+    const key = s.start.key;
+    const list = this.list(key);
+    this.undoManager.stopCapturing();
+    const p = this.transact(() => {
+      const at = s.collapsed ? s.start : this.deleteSelectionIn(s);
+      return ops.insertParas(list, at.idx, at.off, paras);
+    });
+    this.undoManager.stopCapturing();
+    this.setCaret({ key, ...p });
+  }
+
+  // ── 표 (한/글 단축키) ───────────────────────────────────────
+
+  private cellKeyAt(tkey: string, r: number, c: number): string | null {
+    const t = this.tables.get(tkey);
+    if (!t) return null;
+    const [, owner = '', ctrl] = tkey.split('|');
+    const rowId = tableRows(t)[r];
+    const colId = tableCols(t)[c];
+    return rowId && colId ? cellKey(owner, Number(ctrl), rowId, colId) : null;
+  }
+
+  /** 칸 안의 커서를 (r, c) 칸 처음으로 */
+  private caretToCell(tkey: string, r: number, c: number): boolean {
+    const key = this.cellKeyAt(tkey, r, c);
+    if (!key || !this.lists.has(key) || !this.rec.ref(key)) return false;
+    this.setCaret({ key, idx: 0, off: 0 });
+    return true;
+  }
+
+  /** Tab / Shift+Tab: 다음·앞 칸으로. 마지막 칸에서 Tab 을 누르면 행을 하나 더한다. 표 밖이면 false. */
+  nextCell(dir: 1 | -1): boolean {
+    const t = this.tableContext();
+    if (!t) return false;
+    const cells = this.tableCells().sort((a, b) => a.row - b.row || a.col - b.col);
+    const i = cells.findIndex((c) => c.row === t.row && c.col === t.col);
+    const next = cells[i + dir];
+    if (next) return this.caretToCell(t.tkey, next.row, next.col) || true;
+    if (dir > 0 && !this.readOnly) {
+      this.ydoc.transact(() => tops.insertRow(this.ydoc, t.tkey, t.rows.length), LOCAL);
+      this.undoManager.stopCapturing();
+      this.caretToCell(t.tkey, t.rows.length, 0);
+    }
+    return true;
+  }
+
+  /** 칸 안에서 Ctrl+Enter: 아래에 행을 더하고 그 행으로 */
+  insertRowAndMove(): string | null {
+    const t = this.tableContext();
+    if (!t) return '표 칸 안에 커서를 두세요.';
+    const err = this.insertTableRow(true);
+    if (err) return err;
+    this.caretToCell(t.tkey, t.row + t.rowSpan, t.col);
+    return null;
+  }
+
+  /** 합친 칸을 모두 품도록 칸 범위를 넓힌다 */
+  private expandRect(r: { r1: number; c1: number; r2: number; c2: number }): { r1: number; c1: number; r2: number; c2: number } {
+    const cells = this.tableCells();
+    let { r1, c1, r2, c2 } = r;
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const c of cells) {
+        const e = { r2: c.row + c.rowSpan - 1, c2: c.col + c.colSpan - 1 };
+        if (c.row > r2 || e.r2 < r1 || c.col > c2 || e.c2 < c1) continue;
+        if (c.row < r1 || e.r2 > r2 || c.col < c1 || e.c2 > c2) {
+          r1 = Math.min(r1, c.row);
+          c1 = Math.min(c1, c.col);
+          r2 = Math.max(r2, e.r2);
+          c2 = Math.max(c2, e.c2);
+          changed = true;
+        }
+      }
+    }
+    return { r1, c1, r2, c2 };
+  }
+
+  private setBlock(tkey: string, a: { r: number; c: number }, h: { r: number; c: number }): void {
+    this.blockAnchor = a;
+    this.blockHead = h;
+    this.cellSel = { tkey, ...this.expandRect({ r1: Math.min(a.r, h.r), c1: Math.min(a.c, h.c), r2: Math.max(a.r, h.r), c2: Math.max(a.c, h.c) }) };
+    this.emit('selection');
+  }
+
+  /** F5: 한 번 = 지금 칸, 두 번 = 블록 넓히기, 세 번 = 표 전체 */
+  cellBlock(): string | null {
+    const t = this.tableContext();
+    if (!t) return this.fail('표 칸 안에서 F5 를 누르면 칸 블록을 고릅니다.');
+    if (!this.cellSel || this.blockMode === 0) {
+      this.blockMode = 1;
+      this.setBlock(t.tkey, { r: t.row, c: t.col }, { r: t.row, c: t.col });
+      this.say('칸 블록 — 화살표: 옮기기, Shift+화살표: 넓히기, M: 합치기, Esc: 끝');
+    } else if (this.blockMode === 1) {
+      this.blockMode = 2;
+      this.say('칸 블록 넓히기 — 화살표로 범위를 넓히세요');
+    } else {
+      this.setBlock(t.tkey, { r: 0, c: 0 }, { r: t.rows.length - 1, c: t.cols.length - 1 });
+      this.say('표 전체');
+    }
+    return null;
+  }
+
+  /** 칸 블록에서 화살표: 옮기거나(넓히기 상태·Shift 면) 넓힌다 */
+  moveBlock(dr: number, dc: number, extend: boolean): boolean {
+    const cs = this.cellSel;
+    if (!cs || !this.blockHead || !this.blockAnchor) return false;
+    const t = this.tables.get(cs.tkey);
+    if (!t) return false;
+    const rows = tableRows(t).length;
+    const cols = tableCols(t).length;
+    // 합친 칸 밖으로 나가도록 범위 끝에서 움직인다.
+    const h = { ...this.blockHead };
+    if (dr > 0) h.r = Math.max(h.r, extend || this.blockMode === 2 ? h.r : cs.r2);
+    if (dc > 0) h.c = Math.max(h.c, extend || this.blockMode === 2 ? h.c : cs.c2);
+    h.r = Math.max(0, Math.min(rows - 1, h.r + dr));
+    h.c = Math.max(0, Math.min(cols - 1, h.c + dc));
+    if (extend || this.blockMode === 2) this.setBlock(cs.tkey, this.blockAnchor, h);
+    else {
+      this.setBlock(cs.tkey, h, h);
+      const key = this.cellKeyAt(cs.tkey, this.cellSel!.r1, this.cellSel!.c1);
+      if (key && this.lists.has(key) && this.rec.ref(key)) {
+        // 커서도 블록 칸으로 (블록 상태는 그대로)
+        const keep = { mode: this.blockMode, sel: this.cellSel, a: this.blockAnchor, h: this.blockHead };
+        this.setCaret({ key, idx: 0, off: 0 });
+        this.blockMode = keep.mode;
+        this.cellSel = keep.sel;
+        this.blockAnchor = keep.a;
+        this.blockHead = keep.h;
+        this.emit('selection');
+      }
+    }
+    return true;
+  }
+
+  /** 칸 블록 끝내기 (Esc) */
+  exitBlock(): boolean {
+    if (!this.cellSel) return false;
+    this.cellSel = null;
+    this.blockMode = 0;
+    this.emit('selection');
+    return true;
+  }
+
+  /** 칸 블록 안의 합친 칸을 모두 나눈다 (S). 블록이 없으면 커서 칸. */
+  splitBlock(): string | null {
+    const cs = this.cellSel;
+    if (!cs) return this.splitCurrentCell();
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const merged = this.tableCells().filter((c) => (c.rowSpan > 1 || c.colSpan > 1) && c.row >= cs.r1 && c.row <= cs.r2 && c.col >= cs.c1 && c.col <= cs.c2);
+    if (!merged.length) return '고른 칸에 합쳐진 칸이 없습니다. 칸 나누기는 합친 칸을 다시 나눕니다.';
+    const t = this.tables.get(cs.tkey)!;
+    this.ydoc.transact(() => {
+      for (const c of merged) tops.splitCell(this.ydoc, cs.tkey, tableRows(t)[c.row]!, tableCols(t)[c.col]!);
+    }, LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  /** 칸 블록의 행 높이(H)·열 너비(W)를 같게 */
+  equalizeBlock(axis: 'width' | 'height'): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const cs = this.cellSel;
+    const tc = this.tableContext();
+    const ref = tc && this.rec.ref(this.selection().head.key);
+    if (!cs || !ref) return '칸 블록(F5)을 고르세요.';
+    const t = this.tables.get(cs.tkey)!;
+    const ids = axis === 'width' ? tableCols(t).slice(cs.c1, cs.c2 + 1) : tableRows(t).slice(cs.r1, cs.r2 + 1);
+    if (ids.length < 2) return axis === 'width' ? '열을 두 개 이상 고르세요.' : '행을 두 개 이상 고르세요.';
+    const sizes = this.lineSizes(axis);
+    const from = axis === 'width' ? cs.c1 : cs.r1;
+    const vals = ids.map((_, i) => sizes[from + i] ?? 0);
+    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+    this.ydoc.transact(() => {
+      for (const id of ids) (axis === 'width' ? tops.setColWidth : tops.setRowHeight)(this.ydoc, cs.tkey, id, avg);
+    }, LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say(axis === 'width' ? '열 너비를 같게' : '행 높이를 같게');
+    return null;
+  }
+
+  /** 열 너비(또는 행 높이) 목록 (HWPUNIT). 합치지 않은 칸에서 읽는다. */
+  private lineSizes(axis: 'width' | 'height'): number[] {
+    const ref = this.rec.ref(this.selection().head.key);
+    if (!ref) return [];
+    const dims = this.adapter.tableDims(ref.sec, ref.parent, ref.ctrl);
+    const out: number[] = [];
+    for (let i = 0; i < (dims?.cellCount ?? 0); i++) {
+      const c = this.adapter.cellInfo(ref.sec, ref.parent, ref.ctrl, i);
+      const span = axis === 'width' ? c.colSpan : c.rowSpan;
+      const at = axis === 'width' ? c.col : c.row;
+      if (span !== 1 || out[at] !== undefined) continue;
+      out[at] = this.adapter.cellSize(ref.sec, ref.parent, ref.ctrl, i)[axis];
+    }
+    return out;
+  }
+
+  /**
+   * 칸 크기 바꾸기 (칸 블록에서 Ctrl+화살표: 표도 함께 커지고 작아짐,
+   * Alt+화살표: 이웃 열·행과 주고받아 표 크기는 그대로). 블록이 없으면 커서 칸.
+   */
+  resizeBlock(dir: 'left' | 'right' | 'up' | 'down', keepTotal: boolean): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const tc = this.tableContext();
+    if (!tc) return '표 칸 안에 커서를 두세요.';
+    const cs = this.cellSel ?? { tkey: tc.tkey, r1: tc.row, c1: tc.col, r2: tc.row + tc.rowSpan - 1, c2: tc.col + tc.colSpan - 1 };
+    const axis = dir === 'left' || dir === 'right' ? 'width' : 'height';
+    const step = 283.465 * (axis === 'width' ? 2 : 1); // 가로 2mm, 세로 1mm
+    const d = dir === 'right' || dir === 'down' ? step : -step;
+    const t = this.tables.get(cs.tkey)!;
+    const ids = axis === 'width' ? tableCols(t) : tableRows(t);
+    const [a, b] = axis === 'width' ? [cs.c1, cs.c2] : [cs.r1, cs.r2];
+    const sizes = this.lineSizes(axis);
+    const min = 283.465 * 2;
+    const set = axis === 'width' ? tops.setColWidth : tops.setRowHeight;
+    const edits: [string, number][] = [];
+    if (keepTotal) {
+      const nb = b + 1 < ids.length ? b + 1 : a - 1;
+      if (nb < 0) return '이웃한 칸이 없어 크기를 주고받을 수 없습니다.';
+      const sign = nb > b ? 1 : -1;
+      const cur = sizes[b] ?? 0;
+      const other = sizes[nb] ?? 0;
+      const dd = d * sign;
+      if (cur + dd < min || other - dd < min) return '더 줄일 수 없습니다.';
+      edits.push([ids[nb > b ? b : a]!, (nb > b ? cur : sizes[a] ?? 0) + dd], [ids[nb]!, other - dd]);
+    } else {
+      for (let i = a; i <= b; i++) {
+        const v = (sizes[i] ?? 0) + d;
+        if (v < min) return '더 줄일 수 없습니다.';
+        edits.push([ids[i]!, v]);
+      }
+    }
+    this.ydoc.transact(() => {
+      for (const [id, v] of edits) set(this.ydoc, cs.tkey, id, v);
+    }, LOCAL);
+    this.emit('selection');
+    return null;
+  }
+
+  /** 칸 블록의 내용 지우기 (Delete) */
+  clearBlock(): boolean {
+    const cs = this.cellSel;
+    if (!cs || this.readOnly) return false;
+    const keys = this.cellKeysIn(cs);
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      for (const key of keys) {
+        const list = this.list(key);
+        const last = list.length - 1;
+        ops.deleteRange(list, 0, 0, last, this.textLen(key, last), (i) => this.canRemove(key, i));
+      }
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return true;
+  }
+
+  /**
+   * 블록 계산 (Ctrl+Shift+S 합계 / Ctrl+Shift+A 평균): 열마다 숫자를 계산해
+   * 블록 마지막 행이 비어 있으면 그 행에, 아니면 블록 바로 아래 빈 행에, 그것도 아니면 새 행을 넣어 적는다.
+   */
+  blockCalc(kind: 'sum' | 'avg'): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const cs = this.cellSel;
+    if (!cs) return '계산할 칸들을 칸 블록(F5)으로 고르세요.';
+    const t = this.tables.get(cs.tkey)!;
+    const textOf = (r: number, c: number): string | null => {
+      const key = this.cellKeyAt(cs.tkey, r, c);
+      const list = key ? this.lists.get(key) : undefined;
+      return list && key ? Array.from({ length: list.length }, (_, i) => this.text(key, i).toString()).join('').trim() : null;
+    };
+    const rowEmpty = (r: number): boolean => {
+      for (let c = cs.c1; c <= cs.c2; c++) if (textOf(r, c)) return false;
+      return true;
+    };
+    let r2 = cs.r2;
+    let target: number;
+    let addRow = false;
+    if (cs.r2 > cs.r1 && rowEmpty(cs.r2)) {
+      target = cs.r2;
+      r2 = cs.r2 - 1;
+    } else if (cs.r2 + 1 < tableRows(t).length && rowEmpty(cs.r2 + 1)) target = cs.r2 + 1;
+    else {
+      target = cs.r2 + 1;
+      addRow = true;
+    }
+    const results: [number, string][] = [];
+    for (let c = cs.c1; c <= cs.c2; c++) {
+      const nums: number[] = [];
+      for (let r = cs.r1; r <= r2; r++) {
+        const s = (textOf(r, c) ?? '').replace(/[,\s원]/g, '');
+        if (/^[-+]?\d+(\.\d+)?$/.test(s)) nums.push(Number(s));
+      }
+      if (!nums.length) continue;
+      const v = kind === 'sum' ? nums.reduce((a, b) => a + b, 0) : nums.reduce((a, b) => a + b, 0) / nums.length;
+      results.push([c, v.toLocaleString('ko-KR', { maximumFractionDigits: 2 })]);
+    }
+    if (!results.length) return '고른 칸에 숫자가 없습니다.';
+    this.undoManager.stopCapturing();
+    this.transact(() => {
+      if (addRow) tops.insertRow(this.ydoc, cs.tkey, target);
+      for (const [c, v] of results) {
+        const key = this.cellKeyAt(cs.tkey, target, c);
+        const list = key ? this.lists.get(key) : undefined;
+        if (!key || !list) continue;
+        const last = list.length - 1;
+        ops.deleteRange(list, 0, 0, last, this.textLen(key, last), (i) => this.canRemove(key, i));
+        ops.insertText(list, 0, 0, v);
+      }
+    });
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    this.say(`블록 ${kind === 'sum' ? '합계' : '평균'}를 ${target + 1}행에 적었습니다.`);
+    return null;
+  }
+
+  /** 칸 배경색 (블록 또는 커서 칸). null = 원래대로, 'none' = 배경 없음 */
+  fillCells(color: string | null): string | null {
+    if (this.readOnly) return '보기 권한으로는 고칠 수 없습니다.';
+    const tc = this.tableContext();
+    if (!tc) return '표 칸 안에 커서를 두세요.';
+    if (color !== null && color !== 'none' && !/^#[0-9a-fA-F]{6}$/.test(color)) return '색 값이 올바르지 않습니다.';
+    const cs = this.cellSel ?? { tkey: tc.tkey, r1: tc.row, c1: tc.col, r2: tc.row, c2: tc.col };
+    const t = this.tables.get(cs.tkey)!;
+    const rows = tableRows(t);
+    const cols = tableCols(t);
+    const cells = this.tableCells()
+      .filter((c) => c.row >= cs.r1 && c.row <= cs.r2 && c.col >= cs.c1 && c.col <= cs.c2)
+      .map((c): [string, string] => [rows[c.row]!, cols[c.col]!]);
+    this.ydoc.transact(() => tops.setCellFill(this.ydoc, cs.tkey, cells, color === null ? null : color.toLowerCase()), LOCAL);
+    this.undoManager.stopCapturing();
+    this.emit('selection');
+    return null;
+  }
+
+  // ── 인쇄 ────────────────────────────────────────────────────
+
+  /** 모든 쪽의 SVG (인쇄용) */
+  pageSvgs(): string[] {
+    return Array.from({ length: this.adapter.pageCount() }, (_, i) => this.hwp.renderPageSvg(i));
   }
 
   // ── 다른 참여자 ─────────────────────────────────────────────

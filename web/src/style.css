@@ -235,7 +235,7 @@ input {
   flex: none;
 }
 /* 좁은 화면에서는 도구가 다음 줄로 넘어간다 (가로로 숨지 않게). 넓으면 제목 칸이 줄어든다. */
-@media (max-width: 1100px) {
+@media (max-width: 1360px) {
   .toolbar {
     flex-wrap: wrap;
   }
@@ -320,13 +320,15 @@ input {
   display: inline-flex;
   flex: none;
 }
-.tool.color-apply {
+.tool.color-apply,
+.tool.hl-apply {
   flex-direction: column;
   gap: 1px;
   padding: 0 6px;
   border-radius: 6px 0 0 6px;
 }
-.tool.color-more {
+.tool.color-more,
+.tool.hl-more {
   min-width: 18px;
   padding: 0 3px;
   border-radius: 0 6px 6px 0;
@@ -1857,4 +1859,207 @@ dialog.move-dialog {
   .bulk-bar .hint {
     display: none;
   }
+}
+
+/* ── 둘째 도구 줄 (문단·글자 모양) ── */
+.toolbar.formatbar {
+  padding: 3px 10px;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.formatbar .tool {
+  height: 28px;
+  min-width: 28px;
+}
+.formatbar .tool.text-tool {
+  font-size: 13px;
+  white-space: nowrap;
+  padding: 0 7px;
+}
+.formatbar .tool[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.formatbar .tool.align svg {
+  vertical-align: middle;
+}
+.formatbar .ls-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.formatbar .line-spacing {
+  height: 28px;
+  min-width: 76px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.formatbar .script sup,
+.formatbar .script sub {
+  font-size: 10px;
+}
+.hl-mark {
+  padding: 0 3px;
+  border-radius: 2px;
+  font-weight: 600;
+}
+dialog.help-dialog,
+dialog.symbols-dialog {
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+
+/* ── 찾기 ── */
+.find-panel {
+  position: fixed;
+  top: 104px;
+  right: 24px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  min-width: 320px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.find-panel[hidden],
+.find-row[hidden] {
+  display: none;
+}
+.find-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.find-row input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+}
+.find-count {
+  min-width: 52px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.find-opt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ── 문자표·칸 배경·단축키 ── */
+dialog.symbols-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+dialog.symbols-dialog h3,
+dialog.help-dialog h3 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.sym-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sym-grid .sym {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 17px;
+  cursor: pointer;
+}
+.sym-grid .sym:hover,
+.sym-grid .sym:focus-visible {
+  border-color: var(--accent);
+  background: var(--bg);
+}
+.swatch.big {
+  width: 40px;
+  height: 32px;
+}
+dialog.symbols-dialog .actions,
+dialog.help-dialog .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 14px;
+}
+dialog.help-dialog {
+  width: min(860px, calc(100vw - 32px));
+}
+.help-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 0 24px;
+}
+.help-cols table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.help-cols th {
+  text-align: left;
+  font-weight: normal;
+  white-space: nowrap;
+  padding: 3px 10px 3px 0;
+  vertical-align: top;
+}
+.help-cols td {
+  padding: 3px 0;
+}
+kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg);
+  font: 12px/1.5 inherit;
+}
+.form-dialog .field.check label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.form-dialog select {
+  height: 34px;
+}
+.print-frame {
+  position: fixed;
+  width: 0;
+  height: 0;
+  border: 0;
+}
+.form-dialog .field.check input {
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+}
+.form-dialog .field.check label {
+  color: var(--ink);
+}
+/* 칸이 많은 대화상자(문단 모양·글자 모양)는 두 칸으로 */
+dialog.form-dialog.wide {
+  width: min(560px, calc(100vw - 32px));
+}
+dialog.form-dialog.wide form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+}
+dialog.form-dialog.wide form > h2,
+dialog.form-dialog.wide form > .actions {
+  grid-column: 1 / -1;
 }

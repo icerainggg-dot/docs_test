@@ -1,14 +1,174 @@
 // 키보드·한글 입력기·마우스 입력을 편집 명령으로 바꾼다.
 
-import type { Editor } from './editor.ts';
+import type { Editor, RichClip } from './editor.ts';
 import type { View } from './view.ts';
+import type { Align } from '../../../src/shared/hwp-adapter.ts';
 
-export function bindInput(editor: Editor, view: View): void {
+/** 단축키로 여는 대화상자들 (문서 화면이 채운다) */
+export interface InputUi {
+  find?(replace: boolean): void;
+  symbols?(): void;
+  charShape?(): void;
+  paraShape?(): void;
+  print?(): void;
+  help?(): void;
+  cellFill?(): void;
+  tableAdd?(): void;
+  tableDelete?(): void;
+  /** 명령이 안 될 때 까닭을 알린다 */
+  notify?(msg: string): void;
+}
+
+/** 서식 있는 클립보드 형식 (같은 브라우저 안에서만 쓴다) */
+const RICH_MIME = 'web application/x-docs-rich';
+const RICH_FALLBACK = 'text/x-docs-rich';
+/** 마지막으로 이 탭에서 복사한 것 (클립보드에 서식 형식을 못 실을 때 글자가 같으면 쓴다) */
+let lastClip: RichClip | null = null;
+
+/** Ctrl+Shift+글쇠 → 정렬 (한/글과 같게) */
+const ALIGN_KEYS: Record<string, Align> = { KeyL: 'left', KeyC: 'center', KeyR: 'right', KeyM: 'justify', KeyT: 'distribute', KeyD: 'split' };
+
+export function bindInput(editor: Editor, view: View, ui: InputUi = {}): void {
   const ta = view.input;
   const pagesEl = view.pagesEl;
   let composing = false;
+  /** 칸 블록 중에 시작된 한글 조합은 버린다 (블록 글쇠는 keydown 에서 처리) */
+  let dropComposition = false;
 
   const mod = (e: KeyboardEvent): boolean => e.ctrlKey || e.metaKey;
+  const report = (err: string | null | undefined): void => {
+    if (err) ui.notify?.(err);
+  };
+
+  /** Alt+Shift+글쇠: 한/글 글자·문단 모양 단축키. 한글 입력 상태여도 글쇠 자리(code)로 판단한다. */
+  const altShift = (e: KeyboardEvent): boolean => {
+    switch (e.code) {
+      case 'KeyN':
+        editor.adjustSpacing(-1);
+        return true;
+      case 'KeyW':
+        editor.adjustSpacing(1);
+        return true;
+      case 'KeyJ':
+        editor.adjustRatio(-1);
+        return true;
+      case 'KeyK':
+        editor.adjustRatio(1);
+        return true;
+      case 'KeyB':
+        editor.toggleFormat('b');
+        return true;
+      case 'KeyI':
+        editor.toggleFormat('i');
+        return true;
+      case 'KeyU':
+        editor.toggleFormat('u');
+        return true;
+      case 'KeyP':
+        editor.toggleScript('sup');
+        return true;
+      case 'KeyS':
+        editor.toggleScript('sub');
+        return true;
+      case 'KeyC':
+        editor.resetCharShape();
+        return true;
+      case 'KeyE':
+        editor.stepFontSize(1);
+        return true;
+      case 'KeyR':
+        editor.stepFontSize(-1);
+        return true;
+      case 'KeyA':
+        report(editor.stepLineSpacing(-10));
+        return true;
+      case 'KeyZ':
+        report(editor.stepLineSpacing(10));
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  /** Alt+글쇠 (Shift 없이) */
+  const alt = (e: KeyboardEvent): boolean => {
+    switch (e.code) {
+      case 'KeyL':
+        ui.charShape?.();
+        return true;
+      case 'KeyT':
+        ui.paraShape?.();
+        return true;
+      case 'KeyC':
+        editor.copyShape();
+        return true;
+      case 'Insert':
+        ui.tableAdd?.();
+        return true;
+      case 'Delete':
+        ui.tableDelete?.();
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  /** 칸 블록(F5 또는 칸을 끌어 고름) 중의 글쇠. 처리했으면 true. */
+  const blockKey = (e: KeyboardEvent): boolean => {
+    if (!editor.cellSel) return false;
+    const arrow: Record<string, [number, number, 'left' | 'right' | 'up' | 'down']> = {
+      ArrowLeft: [0, -1, 'left'],
+      ArrowRight: [0, 1, 'right'],
+      ArrowUp: [-1, 0, 'up'],
+      ArrowDown: [1, 0, 'down'],
+    };
+    const a = arrow[e.key];
+    if (a) {
+      if (mod(e)) report(editor.resizeBlock(a[2], false));
+      else if (e.altKey) report(editor.resizeBlock(a[2], true));
+      else editor.moveBlock(a[0], a[1], e.shiftKey);
+      return true;
+    }
+    if (mod(e) && e.shiftKey && (e.code === 'KeyS' || e.code === 'KeyA')) {
+      report(editor.blockCalc(e.code === 'KeyS' ? 'sum' : 'avg'));
+      return true;
+    }
+    if (mod(e) || e.altKey) return false;
+    switch (e.key === 'Escape' || e.key === 'Delete' || e.key === 'Backspace' || e.key === 'F5' ? e.key : e.code) {
+      case 'Escape':
+        editor.exitBlock();
+        return true;
+      case 'Delete':
+      case 'Backspace':
+        editor.clearBlock();
+        return true;
+      case 'F5':
+        report(editor.cellBlock());
+        return true;
+      case 'KeyM':
+        report(editor.mergeSelectedCells());
+        return true;
+      case 'KeyS':
+        report(editor.splitBlock());
+        return true;
+      case 'KeyH':
+        report(editor.equalizeBlock('height'));
+        return true;
+      case 'KeyW':
+        report(editor.equalizeBlock('width'));
+        return true;
+      case 'KeyC':
+        ui.cellFill?.();
+        return true;
+      case 'Enter':
+      case 'Tab':
+        editor.exitBlock();
+        return true;
+      default:
+        // 블록 중에는 글자를 넣지 않는다 (한/글과 같게)
+        return e.key.length === 1 || e.key === 'Process';
+    }
+  };
 
   /** Ctrl/⌘ 와 함께 누른 글쇠. 처리했으면 true. */
   const shortcut = (e: KeyboardEvent): boolean => {
@@ -38,16 +198,49 @@ export function bindInput(editor: Editor, view: View): void {
       case '[':
         editor.stepFontSize(-1);
         return true;
+      case 'f':
+        ui.find?.(false);
+        return true;
+      case 'h':
+        ui.find?.(true);
+        return true;
+      case 'p':
+        ui.print?.();
+        return true;
       default:
         return false; // 복사·붙여넣기 등은 브라우저 기본 동작 → 아래 이벤트로 처리
     }
   };
 
   ta.addEventListener('keydown', (e) => {
-    // 한/글 자간: Alt+Shift+N(좁게) / Alt+Shift+W(넓게). 한글 입력 상태여도 글쇠 자리(code)로 판단한다.
-    if (!composing && e.altKey && e.shiftKey && !mod(e) && (e.code === 'KeyN' || e.code === 'KeyW')) {
+    // 글쇠 자리(code)로 판단하는 단축키는 한글 입력 상태여도 먼저 처리한다.
+    if (!composing && blockKey(e)) {
       e.preventDefault();
-      editor.adjustSpacing(e.code === 'KeyN' ? -1 : 1);
+      if (e.keyCode === 229) dropComposition = true;
+      return;
+    }
+    if (!composing && e.altKey && !mod(e) && (e.shiftKey ? e.code !== 'Tab' && altShift(e) : alt(e))) {
+      e.preventDefault();
+      return;
+    }
+    if (!composing && mod(e) && e.shiftKey && !e.altKey && ALIGN_KEYS[e.code]) {
+      e.preventDefault();
+      report(editor.setAlign(ALIGN_KEYS[e.code]!));
+      return;
+    }
+    if (!composing && e.key === 'F5') {
+      e.preventDefault(); // 새로 고침 대신 칸 블록
+      report(editor.cellBlock());
+      return;
+    }
+    if (!composing && mod(e) && e.key === 'F10') {
+      e.preventDefault();
+      ui.symbols?.();
+      return;
+    }
+    if (!composing && e.key === 'F1') {
+      e.preventDefault();
+      ui.help?.();
       return;
     }
     if (composing || e.isComposing || e.keyCode === 229) return;
@@ -55,10 +248,12 @@ export function bindInput(editor: Editor, view: View): void {
     let handled = true;
     switch (e.key) {
       case 'ArrowLeft':
-        editor.moveChar(-1, shift);
+        if (mod(e)) editor.moveWord(-1, shift);
+        else editor.moveChar(-1, shift);
         break;
       case 'ArrowRight':
-        editor.moveChar(1, shift);
+        if (mod(e)) editor.moveWord(1, shift);
+        else editor.moveChar(1, shift);
         break;
       case 'ArrowUp':
         editor.moveLine(-1, shift);
@@ -75,19 +270,28 @@ export function bindInput(editor: Editor, view: View): void {
         else editor.moveLineEdge(true, shift);
         break;
       case 'Backspace':
-        editor.backspace();
+        if (mod(e)) editor.deleteWord(-1);
+        else editor.backspace();
         break;
       case 'Delete':
-        editor.del();
+        if (mod(e)) editor.deleteWord(1);
+        else editor.del();
         break;
       case 'Enter':
-        editor.enter();
+        // Ctrl+Enter: 본문에서는 쪽 나누기, 표 칸에서는 아래에 행 더하기 (한/글과 같게)
+        if (mod(e)) report(editor.tableContext() ? editor.insertRowAndMove() : editor.pageBreak());
+        else editor.enter();
         break;
       case 'Tab':
-        // 한/글: Shift+Tab 은 커서 자리에 맞춰 내어쓰기(다음 줄 시작 맞추기), Alt+Shift+Tab 은 내어쓰기 없애기
+        // 표 칸: Tab 다음 칸, Shift+Tab 앞 칸 (마지막 칸에서 Tab 은 행 더하기)
+        // 본문: Shift+Tab 은 커서 자리에 맞춰 내어쓰기, Alt+Shift+Tab 은 내어쓰기 없애기
         if (shift && e.altKey) editor.clearHangingIndent();
+        else if (editor.nextCell(shift ? -1 : 1)) break;
         else if (shift) editor.hangingIndentAtCaret();
         else editor.type('\t');
+        break;
+      case 'Escape':
+        handled = editor.exitBlock();
         break;
       default:
         handled = mod(e) && !e.altKey && shortcut(e);
@@ -97,40 +301,72 @@ export function bindInput(editor: Editor, view: View): void {
 
   ta.addEventListener('compositionstart', () => {
     composing = true;
-    editor.beginComposition();
+    if (editor.cellSel) dropComposition = true;
+    if (!dropComposition) editor.beginComposition();
   });
   ta.addEventListener('compositionupdate', (e) => {
-    editor.updateComposition(e.data || '');
+    if (!dropComposition) editor.updateComposition(e.data || '');
   });
   ta.addEventListener('compositionend', (e) => {
     composing = false;
-    editor.endComposition(e.data || '');
+    if (!dropComposition) editor.endComposition(e.data || '');
+    dropComposition = false;
     ta.value = '';
   });
   ta.addEventListener('input', (e) => {
-    if (composing || (e as InputEvent).isComposing) return;
+    if (dropComposition && !composing) dropComposition = false;
+    if (composing || (e as InputEvent).isComposing || editor.cellSel) {
+      if (editor.cellSel && !composing) ta.value = '';
+      return;
+    }
     const text = ta.value;
     ta.value = '';
     if (text) editor.type(text);
   });
 
-  ta.addEventListener('copy', (e) => {
-    const text = editor.selectedText();
-    if (!text || !e.clipboardData) return;
-    e.clipboardData.setData('text/plain', text);
+  // 복사·붙여넣기: 글자와 함께 서식(편집기 안에서만 읽는 형식)을 싣는다.
+  const putClip = (e: ClipboardEvent): boolean => {
+    const clip = editor.copyRich();
+    if (!clip || !clip.text || !e.clipboardData) return false;
+    e.clipboardData.setData('text/plain', clip.text);
+    if (clip.paras.length) {
+      const json = JSON.stringify(clip);
+      for (const type of [RICH_MIME, RICH_FALLBACK]) {
+        try {
+          e.clipboardData.setData(type, json);
+        } catch {
+          /* 이 브라우저는 그 형식을 못 싣는다 */
+        }
+      }
+    }
+    lastClip = clip;
     e.preventDefault();
+    return true;
+  };
+  ta.addEventListener('copy', (e) => {
+    putClip(e);
   });
   ta.addEventListener('cut', (e) => {
-    const text = editor.selectedText();
-    if (!text || !e.clipboardData) return;
-    e.clipboardData.setData('text/plain', text);
-    e.preventDefault();
-    editor.deleteSelection();
+    if (!putClip(e)) return;
+    if (editor.cellSel) editor.clearBlock();
+    else editor.deleteSelection();
   });
   ta.addEventListener('paste', (e) => {
     const text = e.clipboardData?.getData('text/plain') ?? '';
     e.preventDefault();
-    if (text) editor.type(text);
+    let rich: RichClip | null = null;
+    for (const type of [RICH_MIME, RICH_FALLBACK]) {
+      if (rich) break;
+      try {
+        const raw = e.clipboardData?.getData(type);
+        if (raw) rich = JSON.parse(raw) as RichClip;
+      } catch {
+        rich = null;
+      }
+    }
+    if (!rich && lastClip && lastClip.text.replace(/\r/g, '') === text.replace(/\r/g, '')) rich = lastClip;
+    if (rich && Array.isArray(rich.paras) && rich.paras.length && rich.text.replace(/\r/g, '') === text.replace(/\r/g, '')) editor.pasteRich(rich);
+    else if (text) editor.type(text);
   });
 
   ta.addEventListener('focus', () => view.scroller.classList.add('focused'));

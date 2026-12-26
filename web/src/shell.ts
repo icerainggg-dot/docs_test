@@ -164,19 +164,28 @@ export interface FormField {
   name: string;
   label: string;
   value: string;
-  type?: 'number' | 'text';
+  type?: 'number' | 'text' | 'select' | 'checkbox';
   min?: number;
   max?: number;
   step?: number;
   hint?: string;
+  /** type 'select' 의 고를 거리: [값, 보이는 이름] */
+  options?: [string, string][];
 }
 
 /** 작은 입력 창. 확인하면 입력값을, 닫으면 null 을 돌려준다. */
 export function formDialog(title: string, fields: FormField[], submit = '확인'): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
-    const dialog = h('dialog', { class: 'share form-dialog', 'aria-label': title });
-    const inputs = fields.map((f) =>
-      h('input', {
+    const dialog = h('dialog', { class: `share form-dialog${fields.length > 6 ? ' wide' : ''}`, 'aria-label': title });
+    const inputs = fields.map((f): HTMLInputElement | HTMLSelectElement => {
+      if (f.type === 'select') {
+        const sel = h('select', { name: f.name, id: `fd-${f.name}` });
+        for (const [v, label] of f.options ?? []) sel.append(h('option', { value: v }, label));
+        sel.value = f.value;
+        return sel;
+      }
+      if (f.type === 'checkbox') return h('input', { name: f.name, id: `fd-${f.name}`, type: 'checkbox', checked: f.value === '1' });
+      return h('input', {
         name: f.name,
         id: `fd-${f.name}`,
         type: f.type ?? 'text',
@@ -184,18 +193,22 @@ export function formDialog(title: string, fields: FormField[], submit = '확인'
         min: f.min !== undefined ? String(f.min) : null,
         max: f.max !== undefined ? String(f.max) : null,
         step: f.step !== undefined ? String(f.step) : null,
-      }),
-    );
+      });
+    });
     let result: Record<string, string> | null = null;
     const form = h(
       'form',
       { method: 'dialog' },
       h('h2', {}, title),
-      ...fields.map((f, i) => h('div', { class: 'field' }, h('label', { for: `fd-${f.name}` }, f.label), inputs[i]!, f.hint ? h('p', { class: 'hint' }, f.hint) : null)),
+      ...fields.map((f, i) =>
+        f.type === 'checkbox'
+          ? h('div', { class: 'field check' }, h('label', {}, inputs[i]!, ' ', f.label), f.hint ? h('p', { class: 'hint' }, f.hint) : null)
+          : h('div', { class: 'field' }, h('label', { for: `fd-${f.name}` }, f.label), inputs[i]!, f.hint ? h('p', { class: 'hint' }, f.hint) : null),
+      ),
       h('div', { class: 'actions' }, h('button', { class: 'btn', value: 'cancel', type: 'button', onclick: () => dialog.close() }, '취소'), h('button', { class: 'btn primary', value: 'ok' }, submit)),
     );
     form.addEventListener('submit', () => {
-      result = Object.fromEntries(inputs.map((el) => [el.name, el.value]));
+      result = Object.fromEntries(inputs.map((el) => [el.name, el instanceof HTMLInputElement && el.type === 'checkbox' ? (el.checked ? '1' : '') : el.value]));
     });
     dialog.append(form);
     dialog.addEventListener('close', () => {
@@ -204,6 +217,8 @@ export function formDialog(title: string, fields: FormField[], submit = '확인'
     });
     document.body.append(dialog);
     dialog.showModal();
-    inputs[0]?.select();
+    const first = inputs[0];
+    if (first instanceof HTMLInputElement && first.type !== 'checkbox') first.select();
+    else first?.focus();
   });
 }

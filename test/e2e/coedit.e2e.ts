@@ -30,7 +30,9 @@ interface E2EEditor {
     cellSize(sec: number, para: number, ctrl: number, cell: number): { width: number; height: number };
     charProps(ref: unknown, idx: number, off: number): { fontFamily: string; fontSize: number; textColor: string; spacings: number[] };
     paraIndent(ref: unknown, idx: number): number;
+    paraProps(ref: unknown, idx: number): { alignment: string; lineSpacing: number };
   };
+  cellSel: unknown;
 }
 interface E2ESheet {
   display(sheet: number, row: number, col: number): { text: string };
@@ -292,7 +294,7 @@ try {
   await garam.locator('select.font-family').selectOption({ label: '굴림' });
   await garam.locator('input.font-size').fill('18');
   await garam.keyboard.press('Enter');
-  await garam.locator('.color-more').click();
+  await garam.getByRole('button', { name: '글자 색 고르기' }).click();
   await garam.getByRole('menuitem', { name: '파랑', exact: true }).click();
   await waitFor(async () => (await lookAt(narae, 1, 1)) === '굴림/18/#0070c0', '글꼴·크기·색이 상대 문서에 반영된다');
   assert.notEqual((await lookAt(narae, 1, 4)).split('/')[0], '굴림', '고르지 않은 글자는 그대로');
@@ -395,7 +397,7 @@ try {
   await clickText(garam, 0, 0, await hwpCellKey(garam, 1, 0));
   await tableMenu(garam, '칸 크기…');
   await garam.getByLabel('열 너비 (mm)').fill('50');
-  await garam.getByRole('button', { name: '바꾸기' }).click();
+  await garam.getByRole('button', { name: '바꾸기', exact: true }).click();
   const width = (page: Page, key: string): Promise<number> =>
     page.evaluate((k: string) => {
       const ed = window.__editor!;
@@ -415,9 +417,50 @@ try {
   assert.ok((await tablesOf(narae)).some((t) => t.endsWith('2x4(8)')));
   await garam.keyboard.type('새 표');
   await waitFor(async () => (await narae.evaluate(() => [...window.__editor!.lists.keys()].filter((k) => k.startsWith('c|')).map((k) => window.__editor!.list(k).map((p) => String(p.get('t'))).join('')))).includes('새 표'), '새 표 칸 입력');
+  // 한/글 표 단축키: Tab 다음 칸, F5 칸 블록 → Shift+→ 넓히기 → M 합치기
+  const cellTexts = (page: Page): Promise<string[]> =>
+    page.evaluate(() => [...window.__editor!.lists.keys()].filter((k) => k.startsWith('c|')).map((k) => window.__editor!.list(k).map((p) => String(p.get('t'))).join('')));
+  await garam.keyboard.press('Tab');
+  await garam.keyboard.type('둘째');
+  await waitFor(async () => (await cellTexts(narae)).includes('둘째'), 'Tab 으로 다음 칸에 입력');
+  assert.equal((await cellTexts(narae)).some((t) => t.includes('\t')), false, '표에서 Tab 은 탭 글자를 넣지 않는다');
+  await garam.keyboard.press('Shift+Tab');
+  await garam.keyboard.press('F5');
+  await garam.waitForSelector('.overlay .sel.cells');
+  await garam.keyboard.press('Shift+ArrowRight');
+  await garam.keyboard.press('KeyM');
+  await waitFor(async () => (await tablesOf(narae)).some((t) => t.endsWith('2x4(7)')), 'F5 블록 → M 으로 칸 합치기');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => (await tablesOf(narae)).some((t) => t.endsWith('2x4(8)')), '칸 합치기 실행 취소');
   garam.once('dialog', (d) => void d.accept());
   await tableMenu(garam, '표 지우기');
   await waitFor(async () => (await tablesOf(narae)).length === tablesBefore.length, '표 지우기가 상대에게도');
+
+  // 문단 정렬 (Ctrl+Shift+C) · 줄 간격 (Alt+Shift+Z) · 찾아 바꾸기 (Ctrl+H)
+  const paraOf = (page: Page, i: number): Promise<{ alignment: string; lineSpacing: number }> =>
+    page.evaluate((i: number) => {
+      const ed = window.__editor!;
+      const hp = ed.hwpPos({ key: 's0', idx: i, off: 0 })!;
+      return ed.adapter.paraProps(hp.ref, i);
+    }, i);
+  await clickText(garam, 1, 1);
+  await garam.keyboard.press('Control+Shift+KeyC');
+  await waitFor(async () => (await paraOf(narae, 1)).alignment === 'center', '가운데 정렬이 상대에게');
+  const ls0 = (await paraOf(narae, 1)).lineSpacing;
+  await garam.keyboard.press('Alt+Shift+KeyZ');
+  await waitFor(async () => (await paraOf(narae, 1)).lineSpacing === ls0 + 10, '줄 간격 넓게가 상대에게');
+  await garam.keyboard.press('Control+z');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => (await paraOf(narae, 1)).alignment !== 'center' && (await paraOf(narae, 1)).lineSpacing === ls0, '정렬·줄 간격 실행 취소');
+  await garam.locator('.formatbar').waitFor();
+  await garam.keyboard.press('Control+h');
+  await garam.getByLabel('찾을 말').fill('가람');
+  await garam.getByLabel('바꿀 말').fill('가람님');
+  await garam.getByRole('button', { name: '모두 바꾸기' }).click();
+  await waitFor(async () => (await bodyTexts(narae)).join('\n').includes('가람님'), '모두 바꾸기가 상대에게');
+  await garam.keyboard.press('Escape');
+  await garam.keyboard.press('Control+z');
+  await waitFor(async () => !(await bodyTexts(narae)).join('\n').includes('가람님'), '모두 바꾸기 실행 취소 (한 번에)');
   if (shots) {
     await mkdir(shots, { recursive: true });
     await garam.waitForTimeout(300);

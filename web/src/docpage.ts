@@ -9,6 +9,8 @@ import { isBodyKey as isBody } from '../../src/shared/model.ts';
 import { View } from './editor/view.ts';
 import { fontControls } from './fontbar.ts';
 import { bindInput } from './editor/input.ts';
+import type { InputUi } from './editor/input.ts';
+import { formatBar, charShapeDialog, paraShapeDialog, findPanel, symbolsDialog, cellFillDialog, tableAddDialog, tableDeleteDialog, helpDialog, printDoc } from './docdialogs.ts';
 import { connectCollab, denyOverlay, flasher, titleField, shareButton, peerAvatars, statusWidgets, readOnlyBadge, formDialog, progressButtons } from './shell.ts';
 import { readOnlyOf } from './status.ts';
 
@@ -62,6 +64,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
   }
   const ed = editor;
   ed.readOnly = readOnlyOf(meta);
+  ed.docId = id;
   cleanups.push(() => ed.destroy());
   window.__editor = ed;
 
@@ -93,6 +96,22 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
 
   const fonts = fontControls(ed, view, flash);
   cleanups.push(fonts.cleanup);
+  const finder = findPanel(ed, view, flash);
+  cleanups.push(finder.cleanup);
+  const ui: Required<InputUi> = {
+    find: (replace) => finder.open(replace),
+    symbols: () => symbolsDialog(ed, view, flash),
+    charShape: () => void charShapeDialog(ed, flash).then(() => view.focus()),
+    paraShape: () => void paraShapeDialog(ed, flash).then(() => view.focus()),
+    print: () => printDoc(ed, meta.title, flash),
+    help: () => helpDialog(view),
+    cellFill: () => cellFillDialog(ed, view, flash),
+    tableAdd: () => void tableAddDialog(ed, flash).then(() => view.focus()),
+    tableDelete: () => void tableDeleteDialog(ed, flash).then(() => view.focus()),
+    notify: flash,
+  };
+  const fbar = formatBar(ed, view, flash, ui);
+  cleanups.push(fbar.cleanup);
   // 표 메뉴. 항목마다 지금 위치에서 쓸 수 있는지 따로 판단한다.
   type Where = 'body' | 'cell' | 'merged' | 'range';
   const insertTable = async (): Promise<string | null> => {
@@ -122,9 +141,15 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
     ['왼쪽에 열 넣기', ['cell', 'merged'], () => ed.insertTableCol(false)],
     ['오른쪽에 열 넣기', ['cell', 'merged'], () => ed.insertTableCol(true)],
     null,
-    ['칸 합치기', ['range'], () => ed.mergeSelectedCells()],
-    ['칸 나누기', ['merged'], () => ed.splitCurrentCell()],
+    ['칸 블록 고르기 (F5)', ['cell', 'merged'], () => ed.cellBlock()],
+    ['칸 합치기 (M)', ['range'], () => ed.mergeSelectedCells()],
+    ['칸 나누기', ['merged', 'range'], () => ed.splitBlock()],
     ['칸 크기…', ['cell', 'merged'], resizeCell],
+    ['칸 배경색…', ['cell', 'merged', 'range'], () => (ui.cellFill(), null)],
+    ['행 높이 같게', ['range'], () => ed.equalizeBlock('height')],
+    ['열 너비 같게', ['range'], () => ed.equalizeBlock('width')],
+    ['블록 합계', ['range'], () => ed.blockCalc('sum')],
+    ['블록 평균', ['range'], () => ed.blockCalc('avg')],
     null,
     ['행 지우기', ['cell', 'merged'], () => ed.deleteTableRow()],
     ['열 지우기', ['cell', 'merged'], () => ed.deleteTableCol()],
@@ -236,11 +261,11 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
   }
 
   message.remove();
-  const shell = h('div', { class: 'doc' }, toolbar, scroller, flashEl);
+  const shell = h('div', { class: 'doc' }, toolbar, fbar.el, scroller, flashEl);
   root.append(shell);
   cleanups.push(() => shell.remove());
   cleanups.push(() => view.destroy());
-  bindInput(ed, view);
+  bindInput(ed, view, ui);
   view.focus();
   collab.onDenied(() => denyOverlay(shell));
 
@@ -250,6 +275,7 @@ export async function showDoc(root: HTMLElement, meta: DocInfo): Promise<() => v
       btn.setAttribute('aria-pressed', String(Boolean(state[btn.dataset.attr as FormatAttr])));
     }
     fonts.refresh();
+    fbar.refresh();
     peerAvatars(peersEl, ed.peers());
     tableBtn.disabled = !where().length;
   };

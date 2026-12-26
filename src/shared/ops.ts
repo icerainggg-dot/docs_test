@@ -5,7 +5,8 @@
 import type * as Y from 'yjs';
 import { makePara, newParaId, paraText, paraCs, textDelta } from './model.ts';
 import type { DeltaInsert, Para, ParaList } from './model.ts';
-import type { OverlayKey, TextAttrs } from './hwp-adapter.ts';
+import { PARA_KEYS } from './hwp-adapter.ts';
+import type { OverlayKey, TextAttrs, ParaAttrs } from './hwp-adapter.ts';
 
 /** 내 편집임을 나타내는 트랜잭션 origin (실행 취소 대상) */
 export const LOCAL = { local: true } as const;
@@ -68,9 +69,11 @@ export function splitPara(list: ParaList, idx: number, off: number): Pos {
   const cs = attrsAt(p, off).cs ?? paraCs(p);
   if (t.length > off) t.delete(off, t.length - off);
   const np = makePara(newParaId(), cs, tail);
-  // 문단을 가르면 문단 모양(내어쓰기)은 새 문단도 그대로 (한/글과 같게)
-  const ind = p.get('ind');
-  if (typeof ind === 'number') np.set('ind', ind);
+  // 문단을 가르면 문단 모양은 새 문단도 그대로 (한/글과 같게). 쪽 나눔만은 물려주지 않는다.
+  for (const k of PARA_KEYS) {
+    const v = p.get(k);
+    if (k !== 'pb' && v !== undefined) np.set(k, v as string | number);
+  }
   list.insert(idx + 1, [np]);
   return { idx: idx + 1, off: 0 };
 }
@@ -180,6 +183,46 @@ export function insertLines(list: ParaList, idx: number, off: number, text: stri
     if (clean) pos = insertText(list, pos.idx, pos.off, clean, attrs);
   });
   return pos;
+}
+
+/** 문단 모양을 덧입힌다. 값이 null 이면 그 덧입힌 값을 지워 원본 모양으로 돌린다. */
+export function setParaAttrs(list: ParaList, idx: number, attrs: ParaAttrs): void {
+  const p = para(list, idx);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined) continue;
+    if (v === null) {
+      if (p.has(k)) p.delete(k);
+    } else if (p.get(k) !== v) p.set(k, v as string | number);
+  }
+}
+
+/**
+ * 서식 있는 여러 문단을 넣는다 (붙여넣기). paras[0] 은 off 자리에 이어 붙이고, 그 뒤 문단은 갈라 만든다.
+ * 끝난 자리를 돌려준다.
+ */
+export function insertParas(list: ParaList, idx: number, off: number, paras: DeltaInsert[][]): Pos {
+  let pos: Pos = { idx, off };
+  paras.forEach((delta, n) => {
+    if (n > 0) pos = splitPara(list, pos.idx, pos.off);
+    const t = textOf(list, pos.idx);
+    for (const op of delta) {
+      const clean = op.insert.replace(/[\u0000-\u0008\u000a-\u001f]/g, '');
+      if (!clean) continue;
+      t.insert(pos.off, clean, { ...(op.attributes ?? {}) });
+      pos = { idx: pos.idx, off: pos.off + clean.length };
+    }
+  });
+  return pos;
+}
+
+/** 범위의 서식 있는 글자를 문단별 delta 로 (복사용) */
+export function rangeDeltas(list: ParaList, i1: number, o1: number, i2: number, o2: number): DeltaInsert[][] {
+  const out: DeltaInsert[][] = [];
+  for (let i = i1; i <= i2; i++) {
+    const t = textOf(list, i);
+    out.push(sliceDelta(textDelta(t), i === i1 ? o1 : 0, i === i2 ? o2 : t.length));
+  }
+  return out;
 }
 
 /** 문단 첫 줄 들여쓰기(+)/내어쓰기(−)를 정한다 (rHWP indent 단위). */

@@ -1,7 +1,7 @@
 // 표 편집 연산 — Y 문서에 대한 연산이다. (rHWP 반영은 Reconciler 가 한다.)
 // 행·열에 바뀌지 않는 id 를 주고, 새 칸은 빈 문단 리스트로 함께 만든다.
 
-import type * as Y from 'yjs';
+import * as Y from 'yjs';
 import {
   getLists,
   getTables,
@@ -204,6 +204,20 @@ export function setColWidth(ydoc: Y.Doc, tkey: string, colId: string, width: num
 export function setRowHeight(ydoc: Y.Doc, tkey: string, rowId: string, height: number): void {
   const { t } = table(ydoc, tkey);
   tableMap<number>(t, 'heights')?.set(rowId, Math.round(height));
+}
+
+/** 칸 배경색을 덧입힌다 (#rrggbb, 'none' = 배경 없음, null = 원래대로). 칸은 왼쪽 위 (행id, 열id). */
+export function setCellFill(ydoc: Y.Doc, tkey: string, cells: [string, string][], color: string | null): void {
+  const { t } = table(ydoc, tkey);
+  let fills = tableMap<string>(t, 'fills');
+  if (!fills) {
+    fills = new Y.Map<string>();
+    t.set('fills', fills);
+  }
+  for (const [r, c] of cells) {
+    if (color === null) fills.delete(mergeKey(r, c));
+    else fills.set(mergeKey(r, c), color);
+  }
 }
 
 /**

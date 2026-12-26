@@ -13,9 +13,9 @@
 
 import type * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
-import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS, validIndent } from './hwp-adapter.ts';
+import { HwpAdapter, bodyRef, cellRef, overlayToProps, OVERLAY_KEYS, paraToProps } from './hwp-adapter.ts';
 import type { ListRef, TextAttrs } from './hwp-adapter.ts';
-import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, paraId, paraText, paraCs, paraInd, textDelta } from './model.ts';
+import { getLists, getTables, scanDocument, parseKey, parseTableKey, isBodyKey, bodyKey, tableKey, cellKey, tableRows, tableCols, tableMerges, tableSizes, tableFills, mergeKey, paraId, paraText, paraCs, paraAttrs, textDelta } from './model.ts';
 import type { DeltaInsert, Lists, Para, Tables } from './model.ts';
 
 /** listKey → 바뀐 문단 id 들 (null 이면 리스트 전체) */
@@ -51,10 +51,10 @@ interface TableMirror {
 interface Mirror {
   ids: string[];
   fmt: Map<string, FmtRun[]>;
-  /** 문단에 마지막으로 입힌 내어쓰기 (Y 의 ind) */
-  ind?: Map<string, number>;
-  /** 처음 내어쓰기를 입히기 전 원본 값 (실행 취소로 ind 가 없어지면 되돌린다) */
-  ind0?: Map<string, number>;
+  /** 문단에 마지막으로 입힌 문단 모양 (Y 의 ind·al·ls … 를 JSON 으로) */
+  pf?: Map<string, string>;
+  /** 처음 문단 모양을 덧입히기 전의 문단 모양 번호 (덧입힌 값이 없어지면 되돌린다) */
+  ps0?: Map<string, number>;
 }
 
 export type Diff =
@@ -124,6 +124,8 @@ export class Reconciler {
   /** tableKey → rHWP 표의 현재 행·열 id 순서 */
   readonly tableMirror = new Map<string, TableMirror>();
   readonly warnings: string[] = [];
+  /** tableKey → (칸 열쇠 → 덧입힌 배경색 / 원래 테두리·배경 번호) */
+  private readonly fillMirror = new Map<string, { applied: Map<string, string>; base: Map<string, number> }>();
   /** tableKey → ("행,열" → 칸 번호). 표 구조가 바뀌면 지운다. */
   private readonly cellIndex = new Map<string, Map<string, number>>();
 
@@ -270,11 +272,28 @@ export class Reconciler {
       for (const key of [...this.mirror.keys()]) if (key.startsWith(prefix)) this.mirror.delete(key);
       this.tableMirror.delete(tkey);
       this.cellIndex.delete(tkey);
+      this.fillMirror.delete(tkey);
       return true;
     }
     if (!at) return false;
     let touched = false;
     let tm = this.tableMirror.get(tkey);
+
+    // 덧입힌 칸 배경은 표 구조를 바꾸기 전에 원래대로 돌려 두고, 구조를 맞춘 뒤 다시 칠한다.
+    // (행·열을 넣거나 칸을 나눌 때 rHWP 가 이웃 칸의 배경을 물려줄 수 있어, 언제 고쳤든 같은 결과가 되게 한다.)
+    const fm = this.fillMirror.get(tkey) ?? { applied: new Map<string, string>(), base: new Map<string, number>() };
+    this.fillMirror.set(tkey, fm);
+    if (tm && fm.applied.size && a.tableDims(at.sec, at.idx, ctrl)) {
+      const cells: { cellIdx: number; id: number }[] = [];
+      for (const key of fm.applied.keys()) {
+        const r = this.ref(key);
+        const b = fm.base.get(key);
+        if (r && b !== undefined) cells.push({ cellIdx: r.cell, id: b });
+      }
+      a.setCellBorderFill(at.sec, at.idx, ctrl, cells);
+      fm.applied.clear();
+      touched = true;
+    }
 
     // 표 넣기: 표를 품을 빈 문단에 만든다.
     if (!tm) {
@@ -402,6 +421,18 @@ export class Reconciler {
         touched = true;
       }
     }
+
+    // 칸 배경색
+    for (const [rc, color] of tableFills(ty)) {
+      const [r = '', c = ''] = rc.split('|');
+      const key = cellKey(ownerId, ctrl, r, c);
+      const ref = this.ref(key);
+      if (!ref || mergeKey(r, c) !== rc) continue;
+      if (!fm.base.has(key)) fm.base.set(key, a.cellBorderFill(at.sec, at.idx, ctrl, ref.cell));
+      a.fillCell(at.sec, at.idx, ctrl, ref.cell, color);
+      fm.applied.set(key, color);
+      touched = true;
+    }
     if (!touched) return false;
 
     // 칸 대응표 고치기: 없어진 칸은 지우고, 새 칸은 rHWP 쪽을 빈 문단 하나로 정리해 등록한 뒤 내용을 Y 에서 맞춘다.
@@ -476,8 +507,8 @@ export class Reconciler {
       }
       a.removePara(ref, i);
       m.fmt.delete(id);
-      m.ind?.delete(id);
-      m.ind0?.delete(id);
+      m.pf?.delete(id);
+      m.ps0?.delete(id);
       m.ids.splice(i, 1);
       touched = true;
     }
@@ -510,42 +541,40 @@ export class Reconciler {
       const id = target[idx]!;
       if (m.ids[idx] !== id) break; // 구조가 어긋났으면 더 진행하지 않는다.
       if (changedIds && !changedIds.has(id) && !fresh.has(id)) continue;
-      if (fresh.has(id) && idx > 0) this.resetFreshIndent(ref, idx, m.ids[idx - 1]!, paras[idx]!, m);
+      if (fresh.has(id) && idx > 0) this.resetFreshShape(ref, idx, id, m.ids[idx - 1]!, m);
       if (this.syncPara(ref, idx, id, paras[idx]!, m)) touched = true;
-      if (this.syncIndent(ref, idx, id, paras[idx]!, m)) touched = true;
+      if (this.syncParaShape(ref, idx, id, paras[idx]!, m)) touched = true;
     }
     return touched;
   }
 
   /**
-   * 새 문단은 rHWP 가 앞 문단의 모양을 물려 만들 수 있다. 앞 문단에 덧입힌 내어쓰기가 있으면
-   * 새 문단(내어쓰기를 따로 정하지 않은 것)은 원본 값으로 돌려, 언제 만들었든 같은 결과가 되게 한다.
+   * 새 문단은 rHWP 가 앞 문단의 모양을 물려 만들 수 있다. 앞 문단에 덧입힌 모양이 있으면
+   * 새 문단은 앞 문단의 원래 모양에서 시작하게 해, 언제 만들었든(실시간이든 저장 때든) 같은 결과가 되게 한다.
    */
-  private resetFreshIndent(ref: ListRef, idx: number, prevId: string, para: Para, m: Mirror): void {
-    if (validIndent(paraInd(para))) return;
-    const base = m.ind0?.get(prevId);
+  private resetFreshShape(ref: ListRef, idx: number, id: string, prevId: string, m: Mirror): void {
+    const base = m.ps0?.get(prevId);
     if (base === undefined) return;
-    if (this.adapter.paraIndent(ref, idx) !== base) this.adapter.setParaIndent(ref, idx, base);
+    if (this.adapter.paraShapeId(ref, idx) !== base) this.adapter.setParaShapeId(ref, idx, base);
+    m.ps0!.set(id, base);
   }
 
-  /** 문단 내어쓰기(ind)를 맞춘다. */
-  private syncIndent(ref: ListRef, idx: number, id: string, para: Para, m: Mirror): boolean {
-    const raw = paraInd(para);
-    const want = validIndent(raw) ? raw : undefined;
-    const have = m.ind?.get(id);
+  /** 문단에 덧입힌 모양(ind·al·ls·ml·mr·sb·sa·pb)을 맞춘다. 원래 모양 번호로 되돌린 뒤 덧입힌 값을 한 번에 입힌다. */
+  private syncParaShape(ref: ListRef, idx: number, id: string, para: Para, m: Mirror): boolean {
+    const props = paraToProps(paraAttrs(para));
+    const want = props ? JSON.stringify(props) : '';
+    const have = m.pf?.get(id) ?? '';
     if (want === have) return false;
     const a = this.adapter;
-    m.ind ??= new Map();
-    m.ind0 ??= new Map();
-    if (want !== undefined) {
-      if (!m.ind0.has(id)) m.ind0.set(id, a.paraIndent(ref, idx));
-      a.setParaIndent(ref, idx, want);
-      m.ind.set(id, want);
-    } else {
-      const base = m.ind0.get(id);
-      if (base !== undefined) a.setParaIndent(ref, idx, base);
-      m.ind.delete(id);
-    }
+    m.pf ??= new Map();
+    m.ps0 ??= new Map();
+    if (!m.ps0.has(id)) m.ps0.set(id, a.paraShapeId(ref, idx));
+    const base = m.ps0.get(id)!;
+    if (a.paraShapeId(ref, idx) !== base) a.setParaShapeId(ref, idx, base);
+    if (props) {
+      a.applyParaFormat(ref, idx, props);
+      m.pf.set(id, want);
+    } else m.pf.delete(id);
     return true;
   }
 

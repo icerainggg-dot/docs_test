@@ -20,16 +20,23 @@
 //   - b, i, u, s, col : 동시편집 중에 덧입힌 서식(굵게/기울임/밑줄/취소선/글자색 #rrggbb)
 //   - ff, fs        : 덧입힌 글꼴 이름, 글자 크기(HWPUNIT, 1pt = 100)
 //   - sp            : 덧입힌 자간(%)
+//   - va, hl, rt    : 덧입힌 위/아래첨자('sup'|'sub'|'none'), 형광펜 색(#rrggbb|'none'), 장평(%)
 //
 // 문단(Y.Map) 속성
 //   - ind           : 덧입힌 첫 줄 들여쓰기(+)/내어쓰기(−) — rHWP indent 단위(화면 px × 150). 없으면 원본 그대로
+//   - al, ls        : 덧입힌 정렬, 줄 간격(%)
+//   - ml, mr, sb, sa: 덧입힌 왼쪽/오른쪽 여백, 문단 위/아래 간격 (indent 와 같은 단위, 1pt = 200)
+//   - pb            : 문단 앞에서 쪽 나눔
+//
+// 표(TableYMap)의 fills : Y.Map<"<행id>|<열id>", "#rrggbb"|"none">  덧입힌 칸 배경색
 //
 // 문단 id 는 원본 문단이면 "<listKey>p<번호>", 새 칸의 첫 문단은 "<listKey>p0", 그 밖의 새 문단은 임의 문자열이다.
 
 import * as Y from 'yjs';
 import type { HwpDocument } from '@rhwp/core';
 import { HwpAdapter, bodyRef, cellRef } from './hwp-adapter.ts';
-import type { ListRef, ShapeRun, TextAttrs } from './hwp-adapter.ts';
+import { PARA_KEYS, validParaAttr } from './hwp-adapter.ts';
+import type { ListRef, ShapeRun, TextAttrs, ParaAttrs } from './hwp-adapter.ts';
 
 export const LISTS = 'lists';
 export const TABLES = 'tables';
@@ -91,6 +98,16 @@ export const paraText = (p: Para): Y.Text => p.get('t') as Y.Text;
 export const paraCs = (p: Para): number | undefined => p.get('cs') as number | undefined;
 export const paraInd = (p: Para): number | undefined => p.get('ind') as number | undefined;
 
+/** 문단에 덧입힌 문단 모양 (올바른 값만) */
+export function paraAttrs(p: Para): ParaAttrs {
+  const out: Record<string, unknown> = {};
+  for (const k of PARA_KEYS) {
+    const v = p.get(k);
+    if (v !== undefined && validParaAttr(k, v)) out[k] = v;
+  }
+  return out as ParaAttrs;
+}
+
 /** Y.Text 의 delta 를 글자 넣기 연산 배열로 (글자가 아닌 것은 뺀다) */
 export function textDelta(t: Y.Text): DeltaInsert[] {
   return (t.toDelta() as { insert: unknown; attributes?: TextAttrs }[]).filter(
@@ -129,7 +146,14 @@ export const getLists = (ydoc: Y.Doc): Lists => ydoc.getMap<ParaList>(LISTS);
 export const getTables = (ydoc: Y.Doc): Tables => ydoc.getMap<TableYMap>(TABLES);
 
 export const tableArr = (t: TableYMap, name: 'rows' | 'cols'): Y.Array<string> | undefined => t.get(name) as Y.Array<string> | undefined;
-export const tableMap = <V>(t: TableYMap, name: 'merges' | 'widths' | 'heights'): Y.Map<V> | undefined => t.get(name) as Y.Map<V> | undefined;
+export const tableMap = <V>(t: TableYMap, name: 'merges' | 'widths' | 'heights' | 'fills'): Y.Map<V> | undefined => t.get(name) as Y.Map<V> | undefined;
+
+/** 덧입힌 칸 배경색 ("행id|열id" → #rrggbb 또는 'none') */
+export function tableFills(t: TableYMap): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [k, v] of tableMap<unknown>(t, 'fills') ?? []) if (typeof v === 'string' && (v === 'none' || /^#[0-9a-fA-F]{6}$/.test(v))) out.set(k, v);
+  return out;
+}
 
 export function tableRows(t: TableYMap): string[] {
   return tableArr(t, 'rows')?.toArray() ?? [];
@@ -276,6 +300,7 @@ export function tableYMap(rows: string[], cols: string[], merges: MergeSpec[] = 
   t.set('merges', mergesYMap(merges));
   t.set('widths', new Y.Map<number>());
   t.set('heights', new Y.Map<number>());
+  t.set('fills', new Y.Map<string>());
   return t;
 }
 
