@@ -166,11 +166,13 @@ export async function createServer({
       } else {
         out = renderHwpx(base, ydoc);
       }
-      bytes = out.bytes;
       save.diffs = out.diffs.length;
-      save.ok = out.diffs.length === 0;
-      if (out.diffs.length) log.warn(`[저장 검사] ${id}: 불일치 ${out.diffs.length}건`, out.diffs.slice(0, 3));
-      await store.saveFile(id, meta.kind, bytes);
+      if (out.diffs.length) {
+        log.warn(`[저장 검사] ${id}: 불일치 ${out.diffs.length}건`, out.diffs.slice(0, 3));
+        throw new Error('저장본 검증 실패: 편집 상태는 보존했습니다.');
+      }
+      await store.saveFile(id, meta.kind, out.bytes);
+      bytes = out.bytes;
     } catch (e) {
       save.ok = false;
       save.error = errorMessage(e);
