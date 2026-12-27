@@ -121,12 +121,25 @@ export class Store {
     }
   }
 
+  // 한 서버에서 같은 문서의 읽기·수정·교체를 직렬화한다. 실패해도 다음 작업은 진행한다.
+  private readonly metaWrites = new Map<string, Promise<DocMeta | null>>();
+
   async updateMeta(id: string, patch: Partial<Omit<DocMeta, 'id'>>): Promise<DocMeta | null> {
-    const meta = await this.meta(id);
-    if (!meta) return null;
-    Object.assign(meta, patch);
-    await this.write(path.join(this.dir(id), 'meta.json'), JSON.stringify(meta, null, 2));
-    return meta;
+    const apply = async () => {
+      const meta = await this.meta(id);
+      if (!meta) return null;
+      Object.assign(meta, patch);
+      await this.write(path.join(this.dir(id), 'meta.json'), JSON.stringify(meta, null, 2));
+      return meta;
+    };
+    const previous = this.metaWrites.get(id);
+    const current = previous ? previous.then(apply, apply) : apply();
+    this.metaWrites.set(id, current);
+    try {
+      return await current;
+    } finally {
+      if (this.metaWrites.get(id) === current) this.metaWrites.delete(id);
+    }
   }
 
   async list(): Promise<DocMeta[]> {
@@ -172,7 +185,12 @@ export class Store {
   /** 저장본을 기록한다. 일정 간격마다 시점별 저장본도 남긴다. */
   async saveFile(id: string, kind: DocKind, bytes: Uint8Array): Promise<void> {
     const dir = this.dir(id);
+    await this.saveVersion(dir, kind, bytes);
+    // 버전 관리까지 성공했을 때만 직전 정상본을 교체한다.
     await this.write(path.join(dir, `latest.${kind}`), bytes);
+  }
+
+  private async saveVersion(dir: string, kind: DocKind, bytes: Uint8Array): Promise<void> {
     const vdir = path.join(dir, 'versions');
     await mkdir(vdir, { recursive: true });
     const names = (await readdir(vdir)).filter((n) => VERSION_RE.test(n)).sort();
